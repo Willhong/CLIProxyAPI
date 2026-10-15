@@ -472,6 +472,11 @@ func (m *Manager) withCodexClientRequest(ctx context.Context, isImage bool, chec
 }
 
 func (m *Manager) Execute(ctx context.Context, providers []string, req cliproxyexecutor.Request, opts cliproxyexecutor.Options) (cliproxyexecutor.Response, error) {
+	var errStrict error
+	opts, errStrict = m.prepareStrictConversation(ctx, opts)
+	if errStrict != nil {
+		return cliproxyexecutor.Response{}, errStrict
+	}
 	scope := m.beginInFlight("")
 	defer func() { scope.end() }()
 	ctx = cliproxyexecutor.WithRequestProxyURL(ctx, opts.ProxyURL)
@@ -510,6 +515,10 @@ func (m *Manager) Execute(ctx context.Context, providers []string, req cliproxye
 	}
 
 	defaultRequestRetry, maxRetryCredentials, maxWait := m.retrySettings()
+	if m.strictEnabled(ctx) {
+		defaultRequestRetry = 0
+		maxRetryCredentials = 0
+	}
 
 	var lastErr error
 	var preferredUpstreamErr error
@@ -641,7 +650,7 @@ func (m *Manager) Execute(ctx context.Context, providers []string, req cliproxye
 		lastErrProvider := attemptProviderFromError(lastErr)
 		lastErr = unwrapExecutionBoundaryError(lastErr)
 		lastErr = m.normalizeSessionAffinityNeverTerminalError(lastErr, normalized, retryModel, opts)
-		if !terminalRoundRejectedByScheduler && !continuitySession.terminated && hasAntigravityProvider(normalized) && shouldAttemptAntigravityCreditsFallbackForProvider(m, lastErrProvider, lastErr, normalized) {
+		if !m.StrictConversationEnabled() && !terminalRoundRejectedByScheduler && !continuitySession.terminated && hasAntigravityProvider(normalized) && shouldAttemptAntigravityCreditsFallbackForProvider(m, lastErrProvider, lastErr, normalized) {
 			if resp, ok, errCredits := m.tryAntigravityCreditsExecute(ctx, req, opts); errCredits != nil {
 				if isTerminalRequestStopError(errCredits) {
 					return cliproxyexecutor.Response{}, unwrapExecutionBoundaryError(errCredits)
@@ -674,6 +683,11 @@ func (m *Manager) Execute(ctx context.Context, providers []string, req cliproxye
 
 // It supports multiple providers for the same model and round-robins the starting provider per model.
 func (m *Manager) ExecuteCount(ctx context.Context, providers []string, req cliproxyexecutor.Request, opts cliproxyexecutor.Options) (cliproxyexecutor.Response, error) {
+	var errStrict error
+	opts, errStrict = m.prepareStrictConversation(ctx, opts)
+	if errStrict != nil {
+		return cliproxyexecutor.Response{}, errStrict
+	}
 	scope := m.beginInFlight("")
 	defer func() { scope.end() }()
 	ctx = cliproxyexecutor.WithRequestProxyURL(ctx, opts.ProxyURL)
@@ -702,6 +716,10 @@ func (m *Manager) ExecuteCount(ctx context.Context, providers []string, req clip
 	}
 
 	defaultRequestRetry, maxRetryCredentials, maxWait := m.retrySettings()
+	if m.strictEnabled(ctx) {
+		defaultRequestRetry = 0
+		maxRetryCredentials = 0
+	}
 
 	var lastErr error
 	var preferredUpstreamErr error
@@ -767,6 +785,11 @@ func (m *Manager) ExecuteCount(ctx context.Context, providers []string, req clip
 // ExecuteStream performs a streaming execution using the configured selector and executor.
 // It supports multiple providers for the same model and round-robins the starting provider per model.
 func (m *Manager) ExecuteStream(ctx context.Context, providers []string, req cliproxyexecutor.Request, opts cliproxyexecutor.Options) (result *cliproxyexecutor.StreamResult, err error) {
+	var errStrict error
+	opts, errStrict = m.prepareStrictConversation(ctx, opts)
+	if errStrict != nil {
+		return nil, errStrict
+	}
 	scope := m.beginInFlight("")
 	defer func() {
 		if scope != nil {
@@ -808,6 +831,10 @@ func (m *Manager) ExecuteStream(ctx context.Context, providers []string, req cli
 	}
 
 	defaultRequestRetry, maxRetryCredentials, maxWait := m.retrySettings()
+	if m.strictEnabled(ctx) {
+		defaultRequestRetry = 0
+		maxRetryCredentials = 0
+	}
 
 	var lastErr error
 	var preferredUpstreamErr error
@@ -1016,7 +1043,7 @@ func (m *Manager) ExecuteStream(ctx context.Context, providers []string, req cli
 		lastErrProvider := attemptProviderFromError(lastErr)
 		lastErr = unwrapExecutionBoundaryError(lastErr)
 		lastErr = m.normalizeSessionAffinityNeverTerminalError(lastErr, normalized, retryModel, opts)
-		if !terminalRoundRejectedByScheduler && !continuitySession.terminated && hasAntigravityProvider(normalized) && shouldAttemptAntigravityCreditsFallbackForProvider(m, lastErrProvider, lastErr, normalized) {
+		if !m.StrictConversationEnabled() && !terminalRoundRejectedByScheduler && !continuitySession.terminated && hasAntigravityProvider(normalized) && shouldAttemptAntigravityCreditsFallbackForProvider(m, lastErrProvider, lastErr, normalized) {
 			if result, ok, errCredits := m.tryAntigravityCreditsExecuteStream(ctx, req, opts); errCredits != nil {
 				if isTerminalRequestStopErrorForProvider("antigravity", errCredits) ||
 					isTOSViolationErrorForProvider("antigravity", errCredits) ||
@@ -4711,6 +4738,9 @@ func (m *Manager) NewHttpRequest(ctx context.Context, auth *Auth, method, target
 
 // HttpRequest injects provider credentials into the supplied HTTP request and executes it.
 func (m *Manager) HttpRequest(ctx context.Context, auth *Auth, req *http.Request) (*http.Response, error) {
+	if m.StrictConversationEnabled() {
+		return nil, strictConversationError("strict_raw_http_unsupported", http.StatusServiceUnavailable)
+	}
 	if m == nil {
 		return nil, &Error{Code: "provider_not_found", Message: "manager is nil"}
 	}
