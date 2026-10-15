@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/api"
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/cachestats"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/config"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/pluginhost"
 	"github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy"
@@ -63,11 +64,19 @@ func StartServiceWithPluginHost(cfg *config.Config, configPath string, localPass
 	}
 
 	err = service.Run(runCtx)
+	flushCacheStats()
 	if err != nil && !errors.Is(err, context.Canceled) {
 		log.Errorf("proxy service exited with error: %v", err)
 		return err
 	}
 	return nil
+}
+
+// flushCacheStats saves cache statistics gathered since the last periodic flush.
+func flushCacheStats() {
+	if err := cachestats.Default().Flush(); err != nil {
+		log.WithError(err).Warn("cache stats: final flush failed")
+	}
 }
 
 // StartServiceBackground starts the proxy service in a background goroutine
@@ -104,6 +113,7 @@ func StartServiceBackgroundWithPluginHost(cfg *config.Config, configPath string,
 		if err := service.Run(ctx); err != nil && !errors.Is(err, context.Canceled) {
 			log.Errorf("proxy service exited with error: %v", err)
 		}
+		flushCacheStats()
 	}()
 
 	return cancelFn, doneCh
