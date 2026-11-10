@@ -22,6 +22,14 @@ func NewConfigSynthesizer() *ConfigSynthesizer {
 	return &ConfigSynthesizer{}
 }
 
+func addSubscriptionFallbackToAttrs(fallback *config.SubscriptionFallbackConfig, attrs map[string]string) {
+	if fallback == nil {
+		return
+	}
+	attrs["subscription_fallback_auth_id"] = fallback.AuthID
+	attrs["subscription_fallback_enabled"] = strconv.FormatBool(fallback.Enabled)
+}
+
 // authProxyConnectionPool converts a per-credential pool override from config into
 // the SDK representation carried on the auth record. Values are copied so the auth
 // snapshot never aliases a live config field.
@@ -234,6 +242,7 @@ func (s *ConfigSynthesizer) synthesizeClaudeKeys(ctx *SynthesisContext) []Config
 		}
 		credentials.ApplyAccountID(ck.AccountID, attrs)
 		credentials.ApplyWeight(ck.Weight, attrs)
+		addSubscriptionFallbackToAttrs(ck.SubscriptionFallback, attrs)
 		if base != "" {
 			attrs["base_url"] = base
 		}
@@ -317,6 +326,7 @@ func (s *ConfigSynthesizer) synthesizeCodexStyleKeys(ctx *SynthesisContext, entr
 		}
 		credentials.ApplyAccountID(entry.AccountID, attrs)
 		credentials.ApplyWeight(entry.Weight, attrs)
+		addSubscriptionFallbackToAttrs(entry.SubscriptionFallback, attrs)
 		if baseURL != "" {
 			attrs["base_url"] = baseURL
 		}
