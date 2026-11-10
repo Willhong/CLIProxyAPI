@@ -3,6 +3,7 @@ package auth
 import (
 	"context"
 	"fmt"
+	"maps"
 	"math"
 	"reflect"
 	"strings"
@@ -301,6 +302,9 @@ func (m *Manager) registerLocked(ctx context.Context, auth *Auth, releaseMutatio
 		auth.CredentialVersion = 1
 	}
 	auth.Generation = 1
+	auth.subscriptionReloadGeneration = 0
+	auth.Metadata = maps.Clone(auth.Metadata)
+	delete(auth.Metadata, subscriptionProofKey)
 	aliasTableBeforeSave := m.oauthModelAlias.Load()
 	// Serialize this credential, but release the manager lock during store I/O.
 	// Persist failures stay non-fatal, but must not be silent: a restart would
@@ -609,6 +613,14 @@ func (m *Manager) updateInternalLockedWithOptions(ctx context.Context, base, aut
 		existingVersion = 1
 	}
 	credChanged := CredentialsChanged(existing, auth)
+	unchangedSubscription := sameSubscriptionReloadIdentity(existing, auth)
+	auth.subscriptionReloadGeneration = 0
+	if mode == updateModeReplace && unchangedSubscription {
+		auth.subscriptionReloadGeneration = existing.subscriptionReloadGeneration
+		if auth.subscriptionReloadGeneration == 0 {
+			auth.subscriptionReloadGeneration = existing.Generation
+		}
+	}
 	if credChanged {
 		auth.CredentialVersion = max(auth.CredentialVersion, existingVersion) + 1
 	} else {
@@ -839,6 +851,7 @@ func (m *Manager) updateInternalLockedWithOptions(ctx context.Context, base, aut
 			auth.Metadata["antigravity_capability_hints"] = persistedHints
 		}
 	}
+	retainSubscriptionProof(auth, existing, unchangedSubscription)
 	auth.EnsureIndex()
 	// Save before publication, including the transactional Meta mint path.
 	// Runtime-only changes made during I/O are merged below, never overwritten.
@@ -911,6 +924,10 @@ func (m *Manager) updateInternalLockedWithOptions(ctx context.Context, base, aut
 		if reconcileOrphanedAuthUnavailable(auth, now) {
 			cooldownStateChanged = true
 		}
+	}
+	retainSubscriptionProof(auth, existing, unchangedSubscription && sameSubscriptionReloadIdentity(existing, auth))
+	if !sameSubscriptionReloadIdentity(existing, auth) || existing.Generation != existingBeforeSave.Generation {
+		auth.subscriptionReloadGeneration = 0
 	}
 	if existing.Generation >= auth.Generation {
 		auth.Generation = existing.Generation + 1
@@ -1280,6 +1297,9 @@ func (m *Manager) Load(ctx context.Context) error {
 		auth.RegistrationEpoch = m.authEpochs[auth.ID]
 		auth.antigravitySuppressionOwner = m.AntigravitySuppressionOwnerID()
 		auth.Generation = 1
+		auth.subscriptionReloadGeneration = 0
+		auth.Metadata = maps.Clone(auth.Metadata)
+		delete(auth.Metadata, subscriptionProofKey)
 		if prev, exists := previousAuths[auth.ID]; exists && prev != nil {
 			auth.antigravityEnumRegistration = prev.antigravityEnumRegistration
 			auth.CredentialVersion = max(auth.CredentialVersion, prev.CredentialVersion)

@@ -3046,6 +3046,8 @@ func (m *Manager) markResult(ctx context.Context, result Result) bool {
 			scheduleUnauthorizedRefresh = true
 		}
 
+		recordSubscriptionProof(auth, result, modelKey, responseHeaders, now)
+		auth.subscriptionReloadGeneration = 0
 		auth.Generation++
 		auth.UpdatedAt = now
 
@@ -3808,6 +3810,8 @@ func clearAuthStateOnSuccess(auth *Auth, now time.Time) {
 	if auth == nil {
 		return
 	}
+	auth.Metadata = maps.Clone(auth.Metadata)
+	delete(auth.Metadata, subscriptionProofKey)
 	if auth.Disabled || auth.Status == StatusDisabled {
 		auth.Unavailable = true
 		return
