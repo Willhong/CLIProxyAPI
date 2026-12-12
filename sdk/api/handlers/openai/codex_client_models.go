@@ -1,6 +1,8 @@
 package openai
 
 import (
+	"sort"
+
 	codexmodels "github.com/router-for-me/CLIProxyAPI/v8/internal/client/codex/models"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/registry"
 	responsesclaude "github.com/router-for-me/CLIProxyAPI/v8/internal/translator/claude/openai/responses"
@@ -26,7 +28,22 @@ func (h *OpenAIAPIHandler) codexClientModelsResponse(clientVersion ...string) ma
 		toolSearchCapabilityForModel = h.SupportsNativeToolSearchModel
 	}
 	modelRegistry := registry.GetGlobalRegistry()
-	return codexmodels.BuildResponseForClientWithToolCapabilities(h.Models(), modelRegistry.GetModelProviders, modelRegistry.GetResponsesWebSearchCapability, applyPatchCapabilityForModel, toolSearchCapabilityForModel, optimizeMultiAgentV2, version)
+	available := h.Models()
+	response := codexmodels.BuildResponseForClientWithToolCapabilities(available, modelRegistry.GetModelProviders, modelRegistry.GetResponsesWebSearchCapability, applyPatchCapabilityForModel, toolSearchCapabilityForModel, optimizeMultiAgentV2, version)
+	models, _ := response["models"].([]map[string]any)
+	sortModelCatalog(available)
+	rank := make(map[string]int, len(available))
+	for i, model := range available {
+		rank[catalogString(model, "id")] = i
+	}
+	sort.SliceStable(models, func(i, j int) bool {
+		return rank[catalogString(models[i], "slug")] < rank[catalogString(models[j], "slug")]
+	})
+	// Codex also sorts by priority, so publish the same order both ways.
+	for i, model := range models {
+		model["priority"] = i + 1
+	}
+	return response
 }
 
 // CodexClientModelsResponse builds a Codex client model response.
