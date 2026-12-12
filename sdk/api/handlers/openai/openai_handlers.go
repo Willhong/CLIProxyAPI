@@ -102,6 +102,7 @@ func (h *OpenAIAPIHandler) OpenAIModels(c *gin.Context) {
 
 		filteredModels[i] = filteredModel
 	}
+	sortModelCatalog(filteredModels)
 
 	h.WriteModelListResponse(c, h.HandlerType(), gin.H{
 		"object": "list",
