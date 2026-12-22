@@ -8,6 +8,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/MoeForge/moego/ojson"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/auth/copilot"
 	internalconfig "github.com/router-for-me/CLIProxyAPI/v8/internal/config"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/registry"
@@ -432,6 +433,9 @@ func (m *Manager) clientModelProjectionForAuth(auth *Auth, routeModel string, no
 			}
 		case stateSuspended:
 			suspendReason = cooldownReason(state.StatusMessage, state.Quota, state.LastError)
+			if !openEnded && !state.Quota.Exceeded && isUpstreamOverloadError(state.LastError) {
+				suspendReason = registry.SuspendReasonOverloaded
+			}
 			suspendUntil = stateUntil
 			credQuotaOpenEnded := credQuotaSuspended && credQuotaUntil.IsZero()
 			credQuotaDominates := false
@@ -473,6 +477,35 @@ func (m *Manager) clientModelProjectionForAuth(auth *Auth, routeModel string, no
 		SuspendReason: suspendReason,
 		SuspendUntil:  suspendUntil,
 		QuotaExceeded: isQuotaExceeded,
+	}
+}
+
+// isUpstreamOverloadError reports whether the upstream rejected the request because it is
+// overloaded (OpenAI server_is_overloaded, Anthropic overloaded_error).
+func isUpstreamOverloadError(err *Error) bool {
+	if err == nil {
+		return false
+	}
+	if isOverloadCode(err.Code) {
+		return true
+	}
+	if !ojson.Valid(err.Message) {
+		return false
+	}
+	for _, path := range []string{"error.code", "error.type", "code", "response.error.code", "response.error.type"} {
+		if isOverloadCode(ojson.Get(err.Message, path).String()) {
+			return true
+		}
+	}
+	return false
+}
+
+func isOverloadCode(code string) bool {
+	switch strings.ToLower(strings.TrimSpace(code)) {
+	case "server_is_overloaded", "overloaded_error":
+		return true
+	default:
+		return false
 	}
 }
 
