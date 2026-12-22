@@ -1729,6 +1729,16 @@ func isQuotaSuspension(reason string) bool {
 	return strings.EqualFold(reason, "quota") || strings.EqualFold(reason, "credential_quota")
 }
 
+// SuspendReasonOverloaded marks a cooldown caused by an upstream overload.
+const SuspendReasonOverloaded = "overloaded"
+
+// isListedCooldown reports whether a suspended model stays in the catalogs. An upstream
+// overload is as temporary as a quota cooldown: dropping the model meanwhile makes clients
+// lose its metadata and hides it from their model pickers.
+func isListedCooldown(reason string) bool {
+	return isQuotaSuspension(reason) || reason == SuspendReasonOverloaded
+}
+
 func clientSuspensionActive(registration *ModelRegistration, clientID string, now time.Time) (string, time.Time, bool) {
 	if registration == nil || len(registration.SuspendedClients) == 0 {
 		return "", time.Time{}, false
@@ -1793,7 +1803,7 @@ func modelRegistrationAvailability(registration *ModelRegistration, now time.Tim
 			if recoveryAt, ok := clientQuotaRecoveryAt(registration, clientID, registration.QuotaExceededClients[clientID]); ok && now.Before(recoveryAt) {
 				quotaAndSuspended++
 			}
-			if isQuotaSuspension(reason) {
+			if isListedCooldown(reason) {
 				cooldownSuspended++
 				continue
 			}
@@ -2207,7 +2217,7 @@ func (r *ModelRegistry) GetAvailableModelsByProvider(provider string) []*ModelIn
 					if recoveryAt, okRecovery := clientQuotaRecoveryAt(registration, clientID, registration.QuotaExceededClients[clientID]); okRecovery && now.Before(recoveryAt) {
 						quotaAndSuspended++
 					}
-					if isQuotaSuspension(reason) {
+					if isListedCooldown(reason) {
 						cooldownSuspended++
 						continue
 					}
