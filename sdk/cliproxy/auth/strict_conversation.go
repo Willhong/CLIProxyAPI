@@ -252,6 +252,7 @@ func (m *Manager) strictPick(ctx context.Context, opts cliproxyexecutor.Options,
 	id, err := strictConversationID(opts)
 	if err != nil {
 		if oneShotWithoutConversation(ctx, err) {
+			opts, _ = m.subscriptionOptions(opts, providers, model, "", tried)
 			return pick(opts)
 		}
 		return nil, nil, "", err

@@ -4,6 +4,8 @@ import (
 	"net/http"
 	"path/filepath"
 	"testing"
+
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/logging"
 )
 
 func TestSubscriptionFallbackExcludesCodexClients(t *testing.T) {
@@ -57,4 +59,25 @@ func TestSubscriptionFallbackExcludesCodexClients(t *testing.T) {
 			})
 		}
 	}
+}
+
+// Image requests carry no conversation, and still use the linked key once the
+// subscription is exhausted.
+func TestSubscriptionFallbackServesOneShotImages(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "bindings.db")
+	if err := InitializeConversationBindings(path); err != nil {
+		t.Fatal(err)
+	}
+	m, ctx, opts := fallbackManager(t, "codex", path)
+	opts.Headers = http.Header{"User-Agent": {"OpenAI/Python 2.54.0"}}
+	ctx = logging.WithEndpoint(ctx, "POST /v1/images/generations")
+	pick := func(want string) {
+		t.Helper()
+		if a, _, err := m.pickNext(ctx, "codex", "fallback-model", opts, nil); err != nil || a.ID != want {
+			t.Fatalf("want %s, got %v %v", want, a, err)
+		}
+	}
+	pick("subscription")
+	exhaustFallback(t, m, "subscription")
+	pick("paid")
 }
