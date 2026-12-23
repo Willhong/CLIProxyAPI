@@ -185,6 +185,17 @@ func (e *modelCooldownError) Error() string {
 	if e.provider != "" {
 		errorBody["provider"] = e.provider
 	}
+	if limit, ok := codexUsageLimitCause(e.cause); ok && !e.claudeCooldown {
+		// Codex clients end the turn and show the reset time only for this error
+		// type. Any other 429 makes them sleep for the whole Retry-After, which is
+		// days for a weekly limit.
+		errorBody["type"] = "usage_limit_reached"
+		errorBody["resets_in_seconds"] = resetSeconds
+		errorBody["resets_at"] = time.Now().Add(e.resetIn).Unix()
+		if plan := limit.Get("plan_type"); plan.Type == ojson.String {
+			errorBody["plan_type"] = plan.String()
+		}
+	}
 	if e.cause != nil {
 		if causeText := ExtractUpstreamErrorSummary(e.cause.Error()); causeText != "" {
 			errorBody["last_upstream_error"] = causeText
@@ -221,6 +232,21 @@ var (
 	sanitizerWindowsPathPattern            = regexp.MustCompile(`(?i)\b[A-Za-z]:\\[^\r\n:,;'"<>]+`)
 	sanitizerWindowsUNCPathPattern         = regexp.MustCompile(`\\\\[^\r\n:,;'"<>]+\\[^\r\n:,;'"<>]+`)
 )
+
+// codexUsageLimitCause returns the upstream error object when the credential is
+// cooling down because its Codex subscription window is exhausted.
+func codexUsageLimitCause(cause error) (ojson.Result, bool) {
+	if cause == nil {
+		return ojson.Result{}, false
+	}
+	raw := cause.Error()
+	start := strings.Index(raw, "{")
+	if start < 0 || !ojson.Valid(raw[start:]) {
+		return ojson.Result{}, false
+	}
+	limit := ojson.Get(raw[start:], "error")
+	return limit, limit.Get("type").String() == "usage_limit_reached"
+}
 
 // ExtractUpstreamErrorSummary extracts and sanitizes a concise error summary from upstream error strings.
 func ExtractUpstreamErrorSummary(raw string) string {
