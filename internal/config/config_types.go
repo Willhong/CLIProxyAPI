@@ -856,10 +856,6 @@ type RoutingConfig struct {
 	StrictConversationAffinity bool `yaml:"strict-conversation-affinity,omitempty" json:"strict-conversation-affinity,omitempty"`
 	// ConversationBindingsFile is an explicitly initialized absolute Bolt DB path.
 	ConversationBindingsFile string `yaml:"conversation-bindings-file,omitempty" json:"conversation-bindings-file,omitempty"`
-	// CodexExhaustedModels maps a model requested by a Codex client to the model that
-	// answers while every Codex credential for it has reached its usage limit. "*"
-	// covers unlisted models; an empty target keeps a model on Codex.
-	CodexExhaustedModels map[string]string `yaml:"codex-exhausted-models,omitempty" json:"codex-exhausted-models,omitempty"`
 	// Strategy selects the credential selection strategy.
 	// Supported values: "round-robin" (default), "weighted-round-robin", "fill-first".
 	Strategy string `yaml:"strategy,omitempty" json:"strategy,omitempty"`

@@ -21,8 +21,6 @@ routing:
 
 Bindings commit before upstream dispatch and are shared safely by concurrent processes. Missing/corrupt DBs and unavailable/deleted credentials fail closed. The only account move is quota exhaustion: when the bound credential is cooling down after a quota or rate-limit error for the requested model, the conversation moves to another credential of the same provider and the new binding is persisted; the new account starts without prompt cache. Other failures (401, 403, 5xx) never switch accounts. Bindings written before per-provider keys are honoured for their own provider. `POST /v1/images/generations` and `/v1/images/edits` without a conversation identity are one-shot: any account is picked and nothing is bound. Home, plugin scheduler/executor and raw SDK HTTP bypass paths are unsupported in strict mode; Antigravity credit fallback is not entered.
 
-`routing.codex-exhausted-models` lets another provider answer Codex clients while every Codex credential for the model has reached its usage limit. The conversation gets a separate binding for the substitute provider, keeps its Codex binding, and returns to it when the limit resets. The substitute never uses a key linked with `subscription-fallback`. When no substitute is available, the client gets the Codex usage limit error. Remote compaction (`/v1/responses/compact`) and HTTP requests with `previous_response_id` are not moved.
-
 ## Existing client settings only
 
 - **Codex:** configure the normal Responses provider base URL to `<proxy-origin>/v1` and use the proxy client key. Stock Codex sends `Session-Id` automatically; do not add a fixed custom conversation header. Resume the saved Codex session normally.

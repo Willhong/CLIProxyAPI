@@ -16,10 +16,6 @@ import (
 
 const subscriptionSelectionMetadataKey = "subscription-fallback-selection"
 
-// SubscriptionsOnlyMetadataKey keeps a request off linked paid keys. The proxy sets
-// it when it chose the model itself, so the client never agreed to paid usage.
-const SubscriptionsOnlyMetadataKey = "subscriptions-only"
-
 type subscriptionSelectionScope struct {
 	provider          string
 	fallbackID        string
@@ -233,11 +229,7 @@ func (m *Manager) subscriptionOptions(opts cliproxyexecutor.Options, providers [
 	// With no binding, let normal subscription selection establish the provider.
 	// Exhaustion is evaluated within the provider that would serve the fallback.
 	now := time.Now()
-	subscriptionsOnly, _ := opts.Metadata[SubscriptionsOnlyMetadataKey].(bool)
 	for _, parent := range candidates {
-		if subscriptionsOnly {
-			break
-		}
 		if bound != "" && parent.ID != bound {
 			continue
 		}

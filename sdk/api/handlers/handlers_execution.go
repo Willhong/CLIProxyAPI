@@ -51,18 +51,13 @@ func (h *BaseAPIHandler) executeWithAuthManager(ctx context.Context, handlerType
 }
 
 func (h *BaseAPIHandler) executeWithAuthManagerFormats(ctx context.Context, entryProtocol, exitProtocol, modelName string, rawJSON []byte, alt string, allowImageModel bool, execOptions modelExecutionOptions) ([]byte, http.Header, *interfaces.ErrorMessage) {
-	requestCtx := ctx
 	originalRequestedModel := modelName
 	// Speech-only models are reachable solely through the speech entry protocol.
 	execOptions.AllowSpeechModel = isModelExecutionSpeechProtocol(entryProtocol)
 	var routeDecision modelRouteDecision
 	decisions := entryProtocol == sdktranslator.FormatOpenAIDecisions.String()
 	if !decisions && !h.isHomeLocalExecutorModel(modelName) {
-		var preparedRoute bool
-		routeDecision, preparedRoute = preparedModelRouteFromContext(ctx, execOptions.SkipRouterPluginID)
-		if !preparedRoute {
-			routeDecision = h.applyModelRouter(ctx, entryProtocol, modelName, rawJSON, false, alt, execOptions)
-		}
+		routeDecision = h.applyModelRouter(ctx, entryProtocol, modelName, rawJSON, false, alt, execOptions)
 	}
 	responseProtocol := modelExecutionResponseProtocol(entryProtocol, exitProtocol)
 	if errMsg := validateNativeInteractionsExecution(entryProtocol, execOptions, routeDecision); errMsg != nil {
@@ -94,9 +89,6 @@ func (h *BaseAPIHandler) executeWithAuthManagerFormats(ctx context.Context, entr
 	reqMeta[coreexecutor.RequestedModelMetadataKey] = originalRequestedModel
 	addAuthSelectionModelMetadata(reqMeta, execOptions.AuthSelectionModel)
 	addModelExecutionSourceMetadata(reqMeta, execOptions.InternalSource)
-	if routeDecision.CodexExhausted {
-		reqMeta[coreauth.SubscriptionsOnlyMetadataKey] = true
-	}
 	setReasoningEffortMetadata(reqMeta, entryProtocol, normalizedModel, rawJSON)
 	setServiceTierMetadata(reqMeta, rawJSON)
 	setGenerateMetadata(reqMeta, rawJSON)
@@ -155,9 +147,6 @@ func (h *BaseAPIHandler) executeWithAuthManagerFormats(ctx context.Context, entr
 		err = enrichAuthSelectionError(err, providers, normalizedModel)
 		errMsg := executionErrorMessage(err)
 		lifecycle.completeError(ctx, errMsg)
-		if rerouted, ok := h.rerouteExhaustedCodex(requestCtx, entryProtocol, modelName, rawJSON, alt, routeDecision, errMsg.StatusCode, execOptions); ok {
-			return h.executeWithAuthManagerFormats(rerouted, entryProtocol, exitProtocol, modelName, rawJSON, alt, allowImageModel, execOptions)
-		}
 		return nil, nil, errMsg
 	}
 	executedReq, executedOpts := afterAuthCapture.apply(req, opts)

@@ -381,9 +381,6 @@ type modelRouteDecision struct {
 	ExecutorPluginID string
 	Provider         string
 	Model            string
-	// CodexExhausted marks the built-in substitute for an exhausted Codex limit.
-	// Without a Provider it records that the substitute failed too.
-	CodexExhausted bool
 }
 
 func routeModel(ctx context.Context, host PluginModelRouterHost, req pluginapi.ModelRouteRequest, skipPluginID string) (pluginapi.ModelRouteResponse, bool) {
@@ -421,53 +418,7 @@ func modelRoutersEnabled(host PluginModelRouterHost, skipPluginID string) bool {
 	return false
 }
 
-// applyModelRouter resolves plugin routes first, then the built-in route for Codex
-// clients whose Codex usage limit is exhausted. A request that continues server-side
-// state stays on Codex, because another provider would miss the earlier turns.
 func (h *BaseAPIHandler) applyModelRouter(ctx context.Context, handlerType, modelName string, rawJSON []byte, stream bool, alt string, execOptions modelExecutionOptions) modelRouteDecision {
-	if decision := h.applyPluginModelRouter(ctx, handlerType, modelName, rawJSON, stream, alt, execOptions); decision != (modelRouteDecision{}) {
-		return decision
-	}
-	if ojson.GetBytesNoCopy(rawJSON, "previous_response_id").String() != "" {
-		return modelRouteDecision{}
-	}
-	return h.codexExhaustedRoute(ctx, handlerType, modelName, alt, execOptions)
-}
-
-func (h *BaseAPIHandler) codexExhaustedRoute(ctx context.Context, handlerType, modelName, alt string, execOptions modelExecutionOptions) modelRouteDecision {
-	if h.AuthManager == nil || handlerType != OpenaiResponse || alt != "" || execOptions.ForcedProvider != "" {
-		return modelRouteDecision{}
-	}
-	provider, model := h.AuthManager.CodexExhaustedRoute(modelExecutionHeaders(ctx, execOptions.Headers), modelName)
-	if provider == "" {
-		return modelRouteDecision{}
-	}
-	return modelRouteDecision{Provider: provider, Model: model, CodexExhausted: true}
-}
-
-// rerouteExhaustedCodex returns the context for one more attempt when status shows
-// that the failed attempt ran into a usage limit. A plain Codex attempt moves to the
-// substitute; a substitute that is limited itself goes back to Codex, so the client
-// is told about the limit of the model it asked for. A request that continues
-// server-side state cannot move to another provider.
-func (h *BaseAPIHandler) rerouteExhaustedCodex(ctx context.Context, handlerType, modelName string, rawJSON []byte, alt string, failed modelRouteDecision, status int, execOptions modelExecutionOptions) (context.Context, bool) {
-	if status != http.StatusTooManyRequests {
-		return ctx, false
-	}
-	var next modelRouteDecision
-	switch {
-	case failed.CodexExhausted && failed.Provider != "":
-		next = modelRouteDecision{CodexExhausted: true}
-	case failed == modelRouteDecision{} && ojson.GetBytesNoCopy(rawJSON, "previous_response_id").String() == "":
-		next = h.codexExhaustedRoute(ctx, handlerType, modelName, alt, execOptions)
-	}
-	if !next.CodexExhausted {
-		return ctx, false
-	}
-	return context.WithValue(ctx, preparedModelRouteContextKey{}, next), true
-}
-
-func (h *BaseAPIHandler) applyPluginModelRouter(ctx context.Context, handlerType, modelName string, rawJSON []byte, stream bool, alt string, execOptions modelExecutionOptions) modelRouteDecision {
 	var decision modelRouteDecision
 	host := h.modelRouterHost()
 	if host == nil || !modelRoutersEnabled(host, execOptions.SkipRouterPluginID) {

@@ -207,13 +207,6 @@ routing:
   # Home, plugin schedulers/executors and raw SDK HTTP requests are unsupported in strict mode.
   strict-conversation-affinity: false
   conversation-bindings-file: "" # absolute path to the initialized database; preserve across restarts
-  # Let another provider answer Codex clients (Codex CLI, BB Codex threads) while every Codex
-  # credential for the model has reached its usage limit. Keys are the requested models, "*"
-  # covers the rest, and an empty target keeps a model on Codex. Requests return to Codex when
-  # the limit resets. Keys linked with subscription-fallback are never used as the substitute.
-  # codex-exhausted-models:
-  #   "*": claude-opus-5-6
-  #   gpt-6-luna: claude-sonnet-5-6
   strategy: "round-robin" # round-robin (default), weighted-round-robin, fill-first
   # weighted-round-robin uses each credential's integer weight (default 1, maximum 1,000,000).
   # Non-positive weights exclude the credential while this strategy is active.

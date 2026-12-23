@@ -227,11 +227,6 @@ func (h *BaseAPIHandler) PrepareStreamModelRoute(ctx context.Context, handlerTyp
 		ctx = context.Background()
 	}
 	decision := h.applyModelRouter(ctx, handlerType, modelName, rawJSON, true, "", modelExecutionOptions{})
-	if decision == (modelRouteDecision{}) {
-		// Websocket turns are expanded to the full transcript before execution, so
-		// a previous_response_id does not tie them to Codex.
-		decision = h.codexExhaustedRoute(ctx, handlerType, modelName, "", modelExecutionOptions{})
-	}
 	ctx = context.WithValue(ctx, preparedModelRouteContextKey{}, decision)
 	hasOverride := strings.TrimSpace(decision.ExecutorPluginID) != "" || strings.TrimSpace(decision.Provider) != ""
 	return ctx, hasOverride
