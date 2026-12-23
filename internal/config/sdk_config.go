@@ -109,6 +109,9 @@ type SDKConfig struct {
 	// NonStreamKeepAliveInterval controls how often blank lines are emitted for non-streaming responses.
 	// <= 0 disables keep-alives. Value is in seconds.
 	NonStreamKeepAliveInterval int `yaml:"nonstream-keepalive-interval,omitempty" json:"nonstream-keepalive-interval,omitempty"`
+
+	// ShrinkImages re-encodes large inline PNG images as JPEG before they are sent upstream.
+	ShrinkImages ShrinkImagesConfig `yaml:"shrink-images" json:"shrink-images"`
 }
 
 // TLSHandshakeTimeout returns the configured upstream TLS handshake bound

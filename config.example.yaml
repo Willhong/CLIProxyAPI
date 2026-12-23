@@ -334,6 +334,19 @@ requests:
   # When > 0, emit blank lines every N seconds for non-streaming responses to prevent idle timeouts.
   nonstream-keepalive-interval: 0
 
+  # Re-encode large inline PNG images as JPEG (same dimensions) before sending them upstream.
+  # Agent clients resend every screenshot of a conversation on each turn, which can exceed the
+  # upstream request size limit before token-based compaction runs. Images with transparency and
+  # images that would not get smaller are sent unchanged. Image generation and edit requests are
+  # never modified.
+  shrink-images:
+    # Default: false.
+    enabled: false
+    # Smallest PNG to re-encode, in decoded bytes. Default: 262144.
+    min-bytes: 262144
+    # JPEG quality, 1-100. Default: 90.
+    jpeg-quality: 90
+
   # Streaming behavior (SSE keep-alives + safe bootstrap retries).
   # streaming:
   #   keepalive-seconds: 15         # Default: 0 (disabled). <= 0 disables keep-alives.

@@ -421,6 +421,33 @@ func (c ResponseCompressionConfig) EffectiveMinBytes() int {
 	return c.MinBytes
 }
 
+// ShrinkImagesConfig controls re-encoding of large inline PNG images as JPEG.
+type ShrinkImagesConfig struct {
+	// Enabled turns the re-encoding on. Default is false.
+	Enabled bool `yaml:"enabled" json:"enabled"`
+	// MinBytes is the smallest PNG, in decoded bytes, that is re-encoded.
+	// Values <= 0 use 262144 (256 KiB).
+	MinBytes int `yaml:"min-bytes,omitempty" json:"min-bytes,omitempty"`
+	// JPEGQuality ranges from 1 to 100. Other values use 90.
+	JPEGQuality int `yaml:"jpeg-quality,omitempty" json:"jpeg-quality,omitempty"`
+}
+
+// EffectiveMinBytes returns the smallest PNG size to re-encode.
+func (c ShrinkImagesConfig) EffectiveMinBytes() int {
+	if c.MinBytes <= 0 {
+		return 256 << 10
+	}
+	return c.MinBytes
+}
+
+// EffectiveJPEGQuality returns the JPEG quality to encode with.
+func (c ShrinkImagesConfig) EffectiveJPEGQuality() int {
+	if c.JPEGQuality < 1 || c.JPEGQuality > 100 {
+		return 90
+	}
+	return c.JPEGQuality
+}
+
 // CodexConfig configures provider-wide Codex request behavior.
 type CodexConfig struct {
 	// WebsocketCompression controls upstream and downstream permessage-deflate; unset means enabled.
