@@ -27,6 +27,9 @@ func addSubscriptionFallbackToAttrs(fallback *config.SubscriptionFallbackConfig,
 	}
 	attrs["subscription_fallback_auth_id"] = fallback.AuthID
 	attrs["subscription_fallback_enabled"] = strconv.FormatBool(fallback.Enabled)
+	if fallback.ExcludeCodexClients {
+		attrs["subscription_fallback_exclude_codex_clients"] = "true"
+	}
 }
 
 // authProxyConnectionPool converts a per-credential pool override from config into

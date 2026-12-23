@@ -31,6 +31,31 @@ func isSubscriptionFallback(a *Auth) bool {
 	return linked || marked
 }
 
+// isCodexClientRequest reports whether Codex itself sent the request. Codex and
+// apps embedding it (BB) set Originator and X-Codex-* on every request, whatever
+// name they put in Originator; other API clients send neither.
+func isCodexClientRequest(headers http.Header) bool {
+	for name, values := range headers {
+		if len(values) == 0 {
+			continue
+		}
+		lower := strings.ToLower(name)
+		if lower == "originator" || strings.HasPrefix(lower, "x-codex-") {
+			return true
+		}
+		if lower == "user-agent" && strings.Contains(strings.ToLower(values[0]), "codex") {
+			return true
+		}
+	}
+	return false
+}
+
+// fallbackServesClient reports whether an enabled linked key may serve the client.
+func fallbackServesClient(api *Auth, headers http.Header) bool {
+	return api.Attributes["subscription_fallback_enabled"] == "true" &&
+		(api.Attributes["subscription_fallback_exclude_codex_clients"] != "true" || !isCodexClientRequest(headers))
+}
+
 // Spending proof is private, response-derived, and independent of cooling scope.
 // JSON-restored credentials require a fresh upstream rejection before spending.
 const subscriptionProofKey = "subscription-fallback-proof"
@@ -162,7 +187,7 @@ func (m *Manager) subscriptionOptions(opts cliproxyexecutor.Options, providers [
 	}
 	configured := false
 	for _, api := range m.auths {
-		if !isSubscriptionFallback(api) || api.Attributes["subscription_fallback_enabled"] != "true" {
+		if !isSubscriptionFallback(api) || !fallbackServesClient(api, opts.Headers) {
 			continue
 		}
 		for _, provider := range providers {
@@ -220,7 +245,7 @@ func (m *Manager) subscriptionOptions(opts cliproxyexecutor.Options, providers [
 				if api == nil || api.Disabled || api.Status == StatusDisabled || api.AuthKind() != AuthKindAPIKey || !isSubscriptionFallback(api) {
 					continue
 				}
-				if api.Attributes["subscription_fallback_auth_id"] != parent.ID || api.Attributes["subscription_fallback_enabled"] != "true" || canonicalSchedulingProvider(api.Provider) != canonicalSchedulingProvider(parent.Provider) {
+				if api.Attributes["subscription_fallback_auth_id"] != parent.ID || !fallbackServesClient(api, opts.Headers) || canonicalSchedulingProvider(api.Provider) != canonicalSchedulingProvider(parent.Provider) {
 					continue
 				}
 				if !m.authSupportsRouteModel(registry.GetGlobalRegistry(), api, model) {

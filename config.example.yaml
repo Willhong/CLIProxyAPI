@@ -899,6 +899,10 @@ upstream:
 #           # connection-pool:                # optional: per-key override of the group pool setting
 #           #   enabled: false                # opt this key out while the group stays pooled
 #           disable-codex-cloaking: false # optional: true disables cloaking; OAuth provider settings do not apply here
+#           subscription-fallback: # optional: use this key only after the linked subscription is exhausted
+#             auth-id: "codex-account.json"
+#             enabled: false
+#             exclude-codex-clients: true # keep Codex itself (CLI, embedded) off this key; other apps may use it
 #           alpha-search: false # optional: allow this key to serve /v1/alpha/search via base-url + /alpha/search
 #           websockets: false # optional: use the Codex upstream WebSocket transport
 #

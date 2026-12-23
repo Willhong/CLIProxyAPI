@@ -1078,6 +1078,10 @@ type CloakConfig struct {
 type SubscriptionFallbackConfig struct {
 	AuthID  string `yaml:"auth-id" json:"auth-id"`
 	Enabled bool   `yaml:"enabled" json:"enabled"`
+	// ExcludeCodexClients keeps requests sent by Codex itself off this API key.
+	// OpenAI rejects Codex usage on organizations enrolled in the ChatGPT API
+	// credits benefit, while ordinary API usage by other apps is accepted.
+	ExcludeCodexClients bool `yaml:"exclude-codex-clients,omitempty" json:"exclude-codex-clients,omitempty"`
 }
 
 type ClaudeKey struct {

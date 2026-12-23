@@ -566,7 +566,12 @@ func applyCodexHeadersWithSIWC(r *http.Request, auth *cliproxyauth.Auth, useSIWC
 	misc.EnsureHeader(r.Header, ginHeaders, "X-Openai-Internal-Codex-Responses-Lite", "")
 
 	cfgUserAgent, _ := codexHeaderDefaults(cfg, auth)
-	ensureHeaderWithConfigPrecedence(r.Header, ginHeaders, "User-Agent", cfgUserAgent, codexUserAgent)
+	defaultUserAgent := codexUserAgent
+	if codexAuthUsesAPIKey(auth) && isCodexCloakingDisabled(cfg, auth) {
+		// A plain API key request must not claim to be Codex when the client names no agent.
+		defaultUserAgent = ""
+	}
+	ensureHeaderWithConfigPrecedence(r.Header, ginHeaders, "User-Agent", cfgUserAgent, defaultUserAgent)
 
 	if stream {
 		r.Header.Set("Accept", "text/event-stream")

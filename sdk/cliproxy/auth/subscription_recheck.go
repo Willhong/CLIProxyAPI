@@ -60,7 +60,7 @@ func (m *Manager) recheckSubscriptionQuota(ctx context.Context, opts cliproxyexe
 		}
 		linked := false
 		for _, key := range m.auths {
-			if key != nil && !key.Disabled && key.Status != StatusDisabled && key.AuthKind() == AuthKindAPIKey && canonicalSchedulingProvider(key.Provider) == provider && key.Attributes["subscription_fallback_enabled"] == "true" && m.authSupportsRouteModel(registry.GetGlobalRegistry(), key, model) {
+			if key != nil && !key.Disabled && key.Status != StatusDisabled && key.AuthKind() == AuthKindAPIKey && canonicalSchedulingProvider(key.Provider) == provider && fallbackServesClient(key, opts.Headers) && m.authSupportsRouteModel(registry.GetGlobalRegistry(), key, model) {
 				parent := m.auths[key.Attributes["subscription_fallback_auth_id"]]
 				if parent == nil || parent.Disabled || parent.Status == StatusDisabled || parent.AuthKind() != AuthKindOAuth || canonicalSchedulingProvider(parent.Provider) != provider || !m.authSupportsRouteModel(registry.GetGlobalRegistry(), parent, model) {
 					continue
