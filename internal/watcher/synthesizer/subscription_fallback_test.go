@@ -11,7 +11,7 @@ import (
 
 func TestSubscriptionFallbackSerializationSynthesisReload(t *testing.T) {
 	for _, enabled := range []bool{false, true} {
-		cfg := config.Config{ClaudeKey: []config.ClaudeKey{{APIKey: "synthetic-claude", SubscriptionFallback: &config.SubscriptionFallbackConfig{AuthID: "parent-claude", Enabled: enabled}}}, CodexKey: []config.CodexKey{{APIKey: "synthetic-codex", SubscriptionFallback: &config.SubscriptionFallbackConfig{AuthID: "parent-codex", Enabled: enabled}}}}
+		cfg := config.Config{ClaudeKey: []config.ClaudeKey{{APIKey: "synthetic-claude", SubscriptionFallback: &config.SubscriptionFallbackConfig{AuthID: "parent-claude", Enabled: enabled}}}, CodexKey: []config.CodexKey{{APIKey: "synthetic-codex", SubscriptionFallback: &config.SubscriptionFallbackConfig{AuthID: "parent-codex", Enabled: enabled, ExcludeCodexClients: enabled}}}}
 		for _, format := range []string{"yaml", "json"} {
 			var data []byte
 			var err error
@@ -43,6 +43,9 @@ func TestSubscriptionFallbackSerializationSynthesisReload(t *testing.T) {
 				}
 				if a.Attributes["subscription_fallback_enabled"] != want || a.Attributes["subscription_fallback_auth_id"] != "parent-"+a.Provider {
 					t.Fatalf("lost fallback association for %s", a.Provider)
+				}
+				if got := a.Attributes["subscription_fallback_exclude_codex_clients"] == "true"; got != (enabled && a.Provider == "codex") {
+					t.Fatalf("exclude-codex-clients for %s = %v", a.Provider, got)
 				}
 			}
 			restored.ClaudeKey[0].SubscriptionFallback = nil
