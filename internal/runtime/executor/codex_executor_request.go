@@ -396,6 +396,15 @@ func applyModelHeaderOverrides(headers http.Header, modelName string) {
 	}
 }
 
+// applyModelHeaderOverridesForAuth skips the overrides, which carry the Codex
+// identity, for an API key configured to send plain API requests.
+func applyModelHeaderOverridesForAuth(headers http.Header, modelName string, cfg *config.Config, auth *cliproxyauth.Auth) {
+	if codexAuthUsesAPIKey(auth) && isCodexCloakingDisabled(cfg, auth) {
+		return
+	}
+	applyModelHeaderOverrides(headers, modelName)
+}
+
 // applyCodexDirectImageHeaders sets Codex upstream headers for direct /images/* calls.
 // Downstream client User-Agent values are not forwarded to reduce Cloudflare 1010 blocks.
 func applyCodexDirectImageHeaders(r *http.Request, auth *cliproxyauth.Auth, token string, stream bool, cfg *config.Config, clientHeaders ...http.Header) {
