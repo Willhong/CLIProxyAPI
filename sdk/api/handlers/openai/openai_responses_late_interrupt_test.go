@@ -26,9 +26,18 @@ func TestResponsesLateInterruptDoesNotPoisonNextCreate(t *testing.T) {
 	gin.SetMode(gin.TestMode)
 	var connections atomic.Int32
 	httpCanceled := make(chan struct{})
+	var httpCalls atomic.Int32
 	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if !strings.EqualFold(r.Header.Get("Upgrade"), "websocket") {
 			w.Header().Set("Content-Type", "text/event-stream")
+			if httpCalls.Add(1) == 1 {
+				const events = `data: {"type":"response.created","response":{"id":"r-done"}}` + "\n\n" +
+					`data: {"type":"response.completed","response":{"id":"r-done","status":"completed","output":[]}}` + "\n\n"
+				if _, errWrite := fmt.Fprint(w, events); errWrite != nil {
+					t.Errorf("HTTP completion: %v", errWrite)
+				}
+				return
+			}
 			if _, errWrite := fmt.Fprint(w, "data: {\"type\":\"response.created\",\"response\":{\"id\":\"r-http\"}}\n\n"); errWrite != nil {
 				t.Errorf("HTTP created: %v", errWrite)
 				return
@@ -161,10 +170,24 @@ func TestResponsesLateInterruptDoesNotPoisonNextCreate(t *testing.T) {
 		t.Fatal(errUpdate)
 	}
 	send(fmt.Sprintf(`{"type":"response.create","model":%q,"input":[{"role":"user","content":"next turn"}]}`, model))
+	expect("response.created", "r-done")
+	expect("response.completed", "r-done")
+	send(`{"type":"response.interrupt","response_id":"r-done","mode":"discard_partial_items"}`)
+	send(fmt.Sprintf(`{"type":"response.create","model":%q,"input":[{"role":"user","content":"continue"}]}`, model))
 	expect("response.created", "r-http")
+	send(`{"type":"response.interrupt","response_id":"unknown"}`)
+	expect("error", "")
+	send(`{"type":"response.interrupt","response_id":"r-done"}`)
 	send(`{"type":"response.interrupt","response_id":"r1"}`)
 	send(`{"type":"response.interrupt","response_id":"r-http"}`)
 	expect("response.incomplete", "r-http")
+	// A duplicate local cancellation is harmless; an invalid frame still fails.
+	send(`{"type":"response.interrupt","response_id":"r-http"}`)
+	send(`{"type":"response.interrupt"}`)
+	_, invalid, errInvalid := client.ReadMessage()
+	if errInvalid != nil || ojson.GetBytesNoCopy(invalid, "error.message").String() != "response.interrupt requires response_id" {
+		t.Fatalf("expected only the missing-ID error, got %s (%v)", invalid, errInvalid)
+	}
 	select {
 	case <-httpCanceled:
 	case <-time.After(3 * time.Second):

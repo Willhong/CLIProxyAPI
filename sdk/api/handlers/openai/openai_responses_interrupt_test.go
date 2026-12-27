@@ -354,6 +354,7 @@ func TestCompleteResponsesWebsocketLocalInterruptCancelsBeforeWritingIncomplete(
 		&responsesWebsocketWriter{},
 		timeline,
 		func(...any) { canceled = true },
+		nil,
 		[]byte(`{"type":"response.interrupt","response_id":"r-http"}`),
 		nil,
 		nil,
