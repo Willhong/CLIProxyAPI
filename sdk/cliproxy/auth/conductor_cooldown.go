@@ -2147,6 +2147,9 @@ func (m *Manager) ResetQuota(ctx context.Context, authID string) (*Auth, []strin
 		models = registeredModels
 	}
 	models = dedupeStrings(models)
+
+	auth.Metadata = maps.Clone(auth.Metadata)
+	delete(auth.Metadata, subscriptionProofKey)
 	auth.Generation++
 	auth.UpdatedAt = now
 	adopted, adoptedCooldown, errPersist := m.persistLockedWithAdoption(WithCodexDiskOuterProtection(ctx), auth)
