@@ -496,10 +496,7 @@ func (m *Manager) beginAutoRefreshJob(ctx context.Context, job *authRefreshJob) 
 		return nil, false
 	}
 	job.running = true
-	m.autoRefreshInFlight++
-	if m.autoRefreshIdleCh == nil {
-		m.autoRefreshIdleCh = make(chan struct{})
-	}
+	m.trackAutoRefreshLocked()
 	var once sync.Once
 	release := func() {
 		once.Do(func() {
@@ -507,6 +504,13 @@ func (m *Manager) beginAutoRefreshJob(ctx context.Context, job *authRefreshJob) 
 		})
 	}
 	return release, true
+}
+
+func (m *Manager) trackAutoRefreshLocked() {
+	m.autoRefreshInFlight++
+	if m.autoRefreshIdleCh == nil {
+		m.autoRefreshIdleCh = make(chan struct{})
+	}
 }
 
 func (m *Manager) finishAutoRefreshInFlight() {

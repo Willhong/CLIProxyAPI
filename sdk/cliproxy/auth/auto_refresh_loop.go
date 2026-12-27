@@ -88,6 +88,7 @@ func (l *authAutoRefreshLoop) run(ctx context.Context) {
 		go l.worker(ctx)
 	}
 
+	go l.watchSubscriptionUsage(ctx)
 	l.loop(ctx)
 }
 

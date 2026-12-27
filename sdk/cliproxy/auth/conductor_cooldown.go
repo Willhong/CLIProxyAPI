@@ -1705,6 +1705,8 @@ func (m *Manager) ResetQuota(ctx context.Context, authID string) (*Auth, []strin
 	}
 	models = dedupeStrings(models)
 
+	auth.Metadata = maps.Clone(auth.Metadata)
+	delete(auth.Metadata, subscriptionProofKey)
 	if !auth.Disabled && auth.Status != StatusDisabled && !hasModelError(auth, now) {
 		if !hasUnauthorizedAuthFailure(auth) {
 			auth.LastError = nil
