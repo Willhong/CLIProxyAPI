@@ -42,6 +42,7 @@ func (l *authAutoRefreshLoop) watchSubscriptionUsage(ctx context.Context) {
 		for len(queue) > 0 && len(pending)-len(queue) < l.concurrency {
 			id := queue[0]
 			queue = queue[1:]
+			seq := m.nextExecutionSeq()
 			a, _ := m.GetByID(id)
 			if !needsSubscriptionUsage(a, time.Now()) || m.HomeEnabled() || m.hasPluginScheduler() {
 				delete(pending, id)
@@ -53,7 +54,7 @@ func (l *authAutoRefreshLoop) watchSubscriptionUsage(ctx context.Context) {
 				continue
 			}
 			go func() {
-				m.checkSubscriptionUsage(ctx, a, exec)
+				m.checkSubscriptionUsage(ctx, a, exec, seq)
 				select {
 				case done <- id:
 				case <-ctx.Done():
@@ -133,7 +134,7 @@ func subscriptionLimit(provider string, q QuotaState, cause *Error) bool {
 	return false
 }
 
-func (m *Manager) checkSubscriptionUsage(ctx context.Context, a *Auth, exec ProviderExecutor) {
+func (m *Manager) checkSubscriptionUsage(ctx context.Context, a *Auth, exec ProviderExecutor, seq uint64) {
 	provider := executorKeyFromAuth(a)
 	endpoint := "https://api.anthropic.com/api/oauth/usage"
 	if provider == "codex" {
@@ -175,7 +176,7 @@ func (m *Manager) checkSubscriptionUsage(ctx context.Context, a *Auth, exec Prov
 	if !usage.IsObject() || usage.Get("error").Exists() {
 		return
 	}
-	m.applySubscriptionUsage(ctx, a, usage)
+	m.applySubscriptionUsage(ctx, a, usage, seq)
 }
 
 func belowSubscriptionLimit(value ojson.Result) bool {
@@ -205,6 +206,33 @@ func fableUsageAvailable(usage ojson.Result) bool {
 	return belowSubscriptionLimit(legacy.Get("utilization"))
 }
 
+// A weekly-only plan can report five_hour: null. Require a corroborating
+// weekly_all reading and never interpret missing data as a reset of a 5h block.
+func claudeSharedUsageAvailable(usage ojson.Result, q QuotaState) bool {
+	if !belowSubscriptionLimit(usage.Get("seven_day.utilization")) {
+		return false
+	}
+	weeklyConfirmed := false
+	for _, limit := range usage.Get("limits").Array() {
+		switch limit.Get("kind").String() {
+		case "weekly_all":
+			if !belowSubscriptionLimit(limit.Get("percent")) {
+				return false
+			}
+			weeklyConfirmed = true
+		case "session":
+			if !belowSubscriptionLimit(limit.Get("percent")) {
+				return false
+			}
+		}
+	}
+	rolling := usage.Get("five_hour")
+	if rolling.Type == ojson.Null {
+		return rolling.Exists() && weeklyConfirmed && !strings.EqualFold(q.cooldownSignals[claudeUnifiedWindowHeader("5h", "status")], "rejected")
+	}
+	return belowSubscriptionLimit(rolling.Get("utilization"))
+}
+
 func subscriptionAvailable(provider string, usage ojson.Result, q QuotaState) bool {
 	if provider == "codex" {
 		limit := usage.Get("rate_limit")
@@ -215,7 +243,7 @@ func subscriptionAvailable(provider string, usage ojson.Result, q QuotaState) bo
 		secondary := limit.Get("secondary_window")
 		return secondary.Type == ojson.Null || belowSubscriptionLimit(secondary.Get("used_percent"))
 	}
-	if !belowSubscriptionLimit(usage.Get("five_hour.utilization")) || !belowSubscriptionLimit(usage.Get("seven_day.utilization")) {
+	if !claudeSharedUsageAvailable(usage, q) {
 		return false
 	}
 	// Shared windows alone cannot prove recovery of a rejected family window.
@@ -241,9 +269,42 @@ func subscriptionAvailable(provider string, usage ojson.Result, q QuotaState) bo
 	return true
 }
 
+// A watcher can enrich file attributes while the GET is in flight. Compare
+// the account and the rejection being checked, not the entire auth generation.
+// A newer 429 advances the dispatch watermark even for an identical deadline.
+func subscriptionProbeCurrent(a, observed *Auth, seq uint64) bool {
+	if a == nil || a.RegistrationEpoch != observed.RegistrationEpoch || a.CredentialVersion != observed.CredentialVersion ||
+		a.Provider != observed.Provider || a.cooldownRecordedSeq >= seq || CredentialsChanged(a, observed) {
+		return false
+	}
+	for _, key := range []string{"account_id", "account_uuid", "organization_uuid", "organization_id", "org_id"} {
+		if authMetadataString(a, key) != authMetadataString(observed, key) {
+			return false
+		}
+	}
+	if a.Generation == observed.Generation {
+		return true
+	}
+	if !cooldownQuotaEqual(a.Quota, observed.Quota) || !cooldownErrorEqual(a.LastError, observed.LastError) ||
+		!maps.Equal(a.Quota.cooldownSignals, observed.Quota.cooldownSignals) {
+		return false
+	}
+	for model, state := range a.ModelStates {
+		if state == nil || !state.Quota.Exceeded {
+			continue
+		}
+		before := observed.ModelStates[model]
+		if state.cooldownRecordedSeq >= seq || before == nil || !cooldownQuotaEqual(state.Quota, before.Quota) ||
+			!cooldownErrorEqual(state.LastError, before.LastError) || !maps.Equal(state.Quota.cooldownSignals, before.Quota.cooldownSignals) {
+			return false
+		}
+	}
+	return true
+}
+
 // Only commit a fresh result for the same registration. A quota lookup is
 // not an inference success and must not change request statistics or bindings.
-func (m *Manager) applySubscriptionUsage(ctx context.Context, observed *Auth, usage ojson.Result) {
+func (m *Manager) applySubscriptionUsage(ctx context.Context, observed *Auth, usage ojson.Result, seq uint64) {
 	unlock, err := m.lockAuthMutationContext(ctx, observed.ID)
 	if err != nil {
 		return
@@ -251,9 +312,8 @@ func (m *Manager) applySubscriptionUsage(ctx context.Context, observed *Auth, us
 	m.mu.Lock()
 	a := m.auths[observed.ID]
 	now := time.Now()
-	if ctx.Err() != nil || m.HomeEnabled() || a == nil || a.RegistrationEpoch != observed.RegistrationEpoch ||
-		a.CredentialVersion != observed.CredentialVersion || a.Generation != observed.Generation ||
-		!needsSubscriptionUsage(a, now) || !releaseSubscriptionLimit(a, observed, usage, now) {
+	if ctx.Err() != nil || m.HomeEnabled() || !subscriptionProbeCurrent(a, observed, seq) ||
+		!needsSubscriptionUsage(a, now) || !releaseSubscriptionLimit(a, usage, now) {
 		m.mu.Unlock()
 		unlock()
 		return
@@ -282,13 +342,13 @@ func (m *Manager) applySubscriptionUsage(ctx context.Context, observed *Auth, us
 	entry.Info("provider confirmed subscription quota recovery before scheduled reset")
 }
 
-func releaseSubscriptionLimit(a, observed *Auth, usage ojson.Result, now time.Time) bool {
+func releaseSubscriptionLimit(a *Auth, usage ojson.Result, now time.Time) bool {
 	provider := executorKeyFromAuth(a)
 	if a.Quota.Reason == "credential_quota" && a.Quota.NextRecoverAt.After(now) {
 		if !subscriptionAvailable(provider, usage, a.Quota) {
 			return false
 		}
-		releaseCredentialQuota(a, observed, now, false)
+		releaseCredentialQuota(a, a.Clone(), now, false)
 		return true
 	}
 	released := false
