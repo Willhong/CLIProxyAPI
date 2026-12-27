@@ -256,6 +256,9 @@ func TestResponsesWebsocketIdleUpstreamEOFIsSilent(t *testing.T) {
 	if got := ojson.GetBytesNoCopy(f.nextError(), "error.code").String(); got != "previous_response_not_found" {
 		t.Fatalf("continuation after idle EOF = %s", got)
 	}
+	// The rejected continuation proves that the first upstream is gone.
+	// Its completed response still belongs to this downstream connection.
+	f.send(`{"type":"response.interrupt","response_id":"r2","mode":"discard_partial_items"}`)
 	f.create("")
 	f.awaitCompleted()
 	if f.connections.Load() != 2 {

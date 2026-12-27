@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -20,8 +21,8 @@ import (
 	cliproxyexecutor "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/executor"
 )
 
-// responsesLocalInterrupt cancels an in-flight HTTP turn. A websocket upstream
-// does not use it; that interrupt is written to the existing socket instead.
+// responsesLocalInterrupt tracks finished responses on the client socket
+// and handles local cancellation only for in-flight HTTP turns.
 // A claimed frame is never silently dropped: the forward loop consumes it, or
 // deliver returns false so the reader answers the interrupt itself.
 //
@@ -34,6 +35,12 @@ type responsesLocalInterrupt struct {
 	active       bool
 	wsTurnActive bool
 	frames       chan []byte
+	activeID     string
+
+	// A downstream socket can outlive an upstream socket or switch to HTTP.
+	// Keep recent terminal IDs across turns, bounded even for long sessions.
+	terminalIDs  [16]string
+	nextTerminal int
 }
 
 func newResponsesLocalInterrupt() *responsesLocalInterrupt {
@@ -50,17 +57,25 @@ func (s *responsesLocalInterrupt) begin(websocketOwned bool) {
 	s.mu.Lock()
 	s.active = true
 	s.wsTurnActive = websocketOwned
+	s.activeID = ""
 	s.mu.Unlock()
 }
 
 // reactivate reopens claims for the next response on the same turn (duplex),
 // preserving the ownership recorded by begin.
-func (s *responsesLocalInterrupt) reactivate() {
+func (s *responsesLocalInterrupt) reactivate(id string) {
 	if s == nil {
 		return
 	}
 	s.mu.Lock()
 	s.active = true
+	s.activeID = id
+	// A new upstream may reuse an ID from a previous connection.
+	for i, old := range s.terminalIDs {
+		if old == id {
+			s.terminalIDs[i] = ""
+		}
+	}
 	s.mu.Unlock()
 }
 
@@ -73,37 +88,37 @@ func (s *responsesLocalInterrupt) endWebsocketTurn() {
 	s.mu.Unlock()
 }
 
-// stopClaims stops accepting new frames without draining the queue: a frame
-// already claimed by deliver stays consumable so the forward loop answers it
-// instead of silently dropping it when the turn ends.
-func (s *responsesLocalInterrupt) stopClaims() {
+// end stops new claims without discarding an interrupt already in the queue.
+func (s *responsesLocalInterrupt) end() {
+	s.finish("")
+}
+
+// Publish the terminal ID and close local cancellation atomically before
+// writing the terminal frame. The frame itself answers a racing interrupt.
+func (s *responsesLocalInterrupt) finish(id string) {
 	if s == nil {
 		return
 	}
 	s.mu.Lock()
+	defer s.mu.Unlock()
 	s.active = false
-	s.mu.Unlock()
+	if id != "" {
+		s.terminalIDs[s.nextTerminal] = id
+		s.nextTerminal = (s.nextTerminal + 1) % len(s.terminalIDs)
+	}
 }
 
-// end stops new claims at turn teardown; claimed frames stay queued for
-// takeClaimed so they can still be answered.
-func (s *responsesLocalInterrupt) end() {
-	s.stopClaims()
-}
-
-// deactivate stops new claims once the turn completed.
-func (s *responsesLocalInterrupt) deactivate() {
-	s.stopClaims()
-}
-
-// isActive reports whether new frames may still be claimed for the turn.
-func (s *responsesLocalInterrupt) isActive() bool {
+func (s *responsesLocalInterrupt) alreadyTerminal(payload []byte) bool {
 	if s == nil {
+		return false
+	}
+	id := ojson.GetBytesNoCopy(payload, "response_id")
+	if id.Type != ojson.String || id.String() == "" {
 		return false
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	return s.active
+	return slices.Contains(s.terminalIDs[:], id.String())
 }
 
 // deliver claims a frame only if it is actually retained: a full queue
@@ -116,6 +131,9 @@ func (s *responsesLocalInterrupt) deliver(payload []byte) bool {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if !s.active || s.wsTurnActive {
+		return false
+	}
+	if s.activeID != "" && s.activeID != ojson.GetBytesNoCopy(payload, "response_id").String() {
 		return false
 	}
 	select {
@@ -173,6 +191,10 @@ func readResponsesWebsocketInput(ctx context.Context, cancel context.CancelCause
 			// response_id, mode, and extension fields must reach upstream unchanged.
 			if json.Valid(payload) && ojson.GetBytesNoCopy(payload, "type").String() == "response.interrupt" {
 				appendResponsesInterruptDiagnostic(timeline, payload, "")
+				if local.alreadyTerminal(payload) {
+					appendResponsesInterruptDiagnostic(timeline, payload, "handled")
+					continue
+				}
 				errInterrupt := interrupt(payload)
 				switch {
 				case errInterrupt == nil:
@@ -180,6 +202,10 @@ func readResponsesWebsocketInput(ctx context.Context, cancel context.CancelCause
 					continue
 				case errors.Is(errInterrupt, cliproxyexecutor.ErrNoActiveUpstreamWebsocket) && local.deliver(payload):
 					appendResponsesInterruptDiagnostic(timeline, payload, "local_http")
+					continue
+				case errors.Is(errInterrupt, cliproxyexecutor.ErrNoActiveUpstreamWebsocket) && local.alreadyTerminal(payload):
+					// Completion raced the upstream lookup or the local claim.
+					appendResponsesInterruptDiagnostic(timeline, payload, "handled")
 					continue
 				default:
 					appendResponsesInterruptDiagnostic(timeline, payload, "rejected")

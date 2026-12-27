@@ -4736,6 +4736,9 @@ func TestResponsesWebsocketPrewarmHandledLocallyForSSEUpstream(t *testing.T) {
 		t.Fatalf("prewarm total tokens = %d, want 0", ojson.GetBytesNoCopy(completedPayload, "response.usage.total_tokens").Int())
 	}
 
+	if errInterrupt := conn.WriteMessage(websocket.TextMessage, []byte(fmt.Sprintf(`{"type":"response.interrupt","response_id":%q}`, prewarmResponseID))); errInterrupt != nil {
+		t.Fatalf("interrupt completed prewarm: %v", errInterrupt)
+	}
 	secondRequest := fmt.Sprintf(`{"type":"response.create","previous_response_id":%q,"input":[{"type":"message","id":"msg-1"}]}`, prewarmResponseID)
 	errWrite = conn.WriteMessage(websocket.TextMessage, []byte(secondRequest))
 	if errWrite != nil {
