@@ -4,6 +4,8 @@ import (
 	"context"
 	"io"
 	"net/http"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 	"testing/synctest"
@@ -306,6 +308,112 @@ func TestSubscriptionEarlyResetChecksFableAllowanceNotCredits(t *testing.T) {
 			t.Fatal("active Fable window recovered but model stayed blocked")
 		}
 	})
+}
+
+func TestSubscriptionEarlyResetProviderWindows(t *testing.T) {
+	withQuotaCooldownEnabled(t)
+	for _, tc := range []struct {
+		name, provider, body string
+		reload, available    bool
+	}{
+		{"single Codex window", "codex", `{"rate_limit":{"allowed":true,"limit_reached":false,"primary_window":{"used_percent":35},"secondary_window":null}}`, false, true},
+		{"reload while checking Codex", "codex", `{"rate_limit":{"allowed":true,"limit_reached":false,"primary_window":{"used_percent":35},"secondary_window":null}}`, true, true},
+		{"weekly only exhausted", "claude", `{"five_hour":null,"seven_day":{"utilization":100},"limits":[{"kind":"weekly_all","percent":100},{"kind":"weekly_scoped","percent":7}]}`, false, false},
+		{"weekly only recovered", "claude", `{"five_hour":null,"seven_day":{"utilization":0},"limits":[{"kind":"weekly_all","percent":0},{"kind":"weekly_scoped","percent":7}]}`, false, true},
+		{"weekly disagreement", "claude", `{"five_hour":null,"seven_day":{"utilization":0},"limits":[{"kind":"weekly_all","percent":100}]}`, false, false},
+		{"session still exhausted", "claude", `{"five_hour":null,"seven_day":{"utilization":0},"limits":[{"kind":"weekly_all","percent":0},{"kind":"session","percent":100}]}`, false, false},
+		{"missing rolling quota", "claude", `{"seven_day":{"utilization":0}}`, false, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				finish := make(chan struct{})
+				e := &recoveryExecutor{usage: func(ctx context.Context, _ *http.Request) (*http.Response, error) {
+					select {
+					case <-finish:
+						return usageResponse(tc.body), nil
+					case <-ctx.Done():
+						return nil, ctx.Err()
+					}
+				}}
+				m, ctx, _ := recoveryManager(t, tc.provider, e)
+				a, _ := m.GetByID("subscription")
+				rejectSubscription(m, a, true)
+				m.StartAutoRefresh(ctx, 15*time.Minute)
+				defer m.StopAutoRefresh()
+				synctest.Wait()
+				if tc.reload {
+					current, _ := m.GetByID(a.ID)
+					if _, err := m.Update(ctx, current); err != nil {
+						t.Fatal(err)
+					}
+				}
+				close(finish)
+				synctest.Wait()
+				after, _ := m.GetByID(a.ID)
+				if got := IsAuthAvailableForModel(after, "fallback-model", time.Now()); got != tc.available {
+					t.Fatalf("routable=%v, want %v", got, tc.available)
+				}
+			})
+		})
+	}
+}
+
+func TestSubscriptionEarlyResetAcrossWatcherRegistration(t *testing.T) {
+	withQuotaCooldownEnabled(t)
+	for _, tc := range []string{"file metadata", "another account", "new rejection"} {
+		t.Run(tc, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				finish := make(chan struct{})
+				e := &recoveryExecutor{usage: func(ctx context.Context, _ *http.Request) (*http.Response, error) {
+					select {
+					case <-finish:
+						return usageResponse(codexAvailable), nil
+					case <-ctx.Done():
+						return nil, ctx.Err()
+					}
+				}}
+				m, ctx, _ := recoveryManager(t, "codex", e)
+				a, _ := m.GetByID("subscription")
+				rejectSubscription(m, a, true)
+				m.StartAutoRefresh(ctx, 15*time.Minute)
+				defer m.StopAutoRefresh()
+				synctest.Wait()
+				if tc == "new rejection" {
+					rejectSubscription(m, a, true)
+				}
+				// The initial file watcher enriches attributes without replacing the token.
+				path := filepath.Join(t.TempDir(), "subscription.json")
+				data := []byte(`{"type":"codex"}`)
+				if err := os.WriteFile(path, data, 0600); err != nil {
+					t.Fatal(err)
+				}
+				a.Attributes[AttributePath] = path
+				a.Attributes[AttributeSourceBackend] = AuthSourceFile
+				if tc == "another account" {
+					a.Metadata["account_id"] = "another-account"
+				}
+				// The watcher publishes an unversioned snapshot, not a runtime clone.
+				a.Generation, a.RegistrationEpoch, a.CredentialVersion = 0, 0, 0
+				a.BindFileSnapshot(path, data)
+				if !a.HasFileSnapshot() {
+					t.Fatal("expected an unversioned watcher snapshot")
+				}
+				if _, err := m.Update(WithSkipPersist(ctx), a); err != nil {
+					t.Fatal(err)
+				}
+				current, _ := m.GetByID(a.ID)
+				if current.Attributes[AttributePath] != path || !current.Quota.Exceeded {
+					t.Fatal("file update did not preserve cooldown")
+				}
+				close(finish)
+				synctest.Wait()
+				after, _ := m.GetByID(a.ID)
+				if got, want := IsAuthAvailableForModel(after, "fallback-model", time.Now()), tc == "file metadata"; got != want {
+					t.Fatalf("routable=%v, want %v", got, want)
+				}
+			})
+		})
+	}
 }
 
 func TestSubscriptionEarlyResetRestoredCooldown(t *testing.T) {
