@@ -88,6 +88,11 @@ func (s *Service) registerModelsForAuthWithConfigAndCache(ctx context.Context, c
 	if provider == constant.GoogleUltra && !googleultra.IsConfigured(cfg) {
 		return s.unregisterModelsForAuthFenced(a, fence)
 	}
+	if compatDetected && isLiteLLMDiscoveryAuth(cfg, a) {
+		// The per-key refresher owns this registration. Static and batched
+		// registration must not clear its last good list on unrelated reloads.
+		return true
+	}
 	if handled, published := s.tryRegisterPluginModelsForAuthWithConfigFenced(ctx, cfg, a, fence, provider, authKind, excluded); handled {
 		return published
 	}

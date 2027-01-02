@@ -2205,7 +2205,11 @@ func TestModelsWithClientVersionReturnsCodexCatalog(t *testing.T) {
 
 	var gpt55 map[string]any
 	var custom map[string]any
-	for _, model := range resp.Models {
+	for i, model := range resp.Models {
+		// The HTTP handler ranks all providers together after template expansion.
+		if priority, ok := model["priority"].(float64); !ok || priority != float64(i+1) {
+			t.Fatalf("%v priority = %v, want %d", model["slug"], model["priority"], i+1)
+		}
 		switch slug, _ := model["slug"].(string); slug {
 		case "gpt-5.5":
 			gpt55 = model
@@ -2237,10 +2241,6 @@ func TestModelsWithClientVersionReturnsCodexCatalog(t *testing.T) {
 	}
 	if got, _ := custom["display_name"].(string); got != "Custom Codex Model" {
 		t.Fatalf("custom display_name = %q, want Custom Codex Model", got)
-	}
-	wantCustomPriority := codexClientTestMaxTemplatePriority(t) + 100
-	if got := int(codexClientTestPriority(custom["priority"])); got != wantCustomPriority {
-		t.Fatalf("custom priority = %v, want %d", custom["priority"], wantCustomPriority)
 	}
 	if got, _ := custom["description"].(string); got != "Custom model from registry" {
 		t.Fatalf("custom description = %q, want Custom model from registry", got)
@@ -2582,17 +2582,6 @@ func TestCodexClientModelsEndpoint_FiltersMaxAndUltraForOlderClientVersion(t *te
 	}
 }
 
-func codexClientTestPriority(raw any) int {
-	switch value := raw.(type) {
-	case int:
-		return value
-	case float64:
-		return int(value)
-	default:
-		return -1
-	}
-}
-
 func hasCodexServiceTier(tiers []any, id string) bool {
 	for _, raw := range tiers {
 		tier, ok := raw.(map[string]any)
@@ -2604,23 +2593,6 @@ func hasCodexServiceTier(tiers []any, id string) bool {
 		}
 	}
 	return false
-}
-
-func codexClientTestMaxTemplatePriority(t *testing.T) int {
-	t.Helper()
-	var payload struct {
-		Models []map[string]any `json:"models"`
-	}
-	if err := json.Unmarshal(registry.GetCodexClientModelsJSON(), &payload); err != nil {
-		t.Fatalf("parse Codex client model templates: %v", err)
-	}
-	maxPriority := 0
-	for _, model := range payload.Models {
-		if priority := codexClientTestPriority(model["priority"]); priority > maxPriority {
-			maxPriority = priority
-		}
-	}
-	return maxPriority
 }
 
 func assertCodexNullableCatalogField(t *testing.T, model map[string]any, key string) {
