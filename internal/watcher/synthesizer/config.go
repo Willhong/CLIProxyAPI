@@ -418,6 +418,9 @@ func (s *ConfigSynthesizer) synthesizeOpenAICompat(ctx *SynthesisContext) []Conf
 			credentials.ApplyWeight(entry.Weight, attrs)
 			if key != "" {
 				attrs["api_key"] = key
+				if compat.LiteLLMDiscovery && prefix != "" && len(compat.Models) == 0 {
+					attrs["litellm_discovery"] = "true"
+				}
 			}
 			if hash := diff.ComputeOpenAICompatModelsHash(compat.Models); hash != "" {
 				attrs["models_hash"] = hash

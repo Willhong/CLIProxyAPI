@@ -166,14 +166,23 @@ func resolveNamedCompatibility[T OpenAICompatConfigEntry](entries []T, providerK
 	return nil
 }
 
-// ResolveCatalogOpenAICompatConfig rejects stale endpoints before publishing
-// models, including when multiple compatibility groups share a display name.
-func ResolveCatalogOpenAICompatConfig[T OpenAICompatConfigEntry](entries []T, auth *Auth, compatName string) *T {
+// ResolveIndexedCatalogOpenAICompatConfig checks the exact configured group.
+// Dynamic discovery must not switch endpoints by falling back to another group.
+func ResolveIndexedCatalogOpenAICompatConfig[T OpenAICompatConfigEntry](entries []T, auth *Auth, compatName string) *T {
 	if entry := configEntryForAuthIndex(auth, entries); entry != nil {
 		name, base, disabled := (*entry).CompatibilityIdentity()
 		if !disabled && MatchesCatalogCompatibility(name, base, compatName, auth) {
 			return entry
 		}
+	}
+	return nil
+}
+
+// ResolveCatalogOpenAICompatConfig rejects stale endpoints before publishing
+// models, including when multiple compatibility groups share a display name.
+func ResolveCatalogOpenAICompatConfig[T OpenAICompatConfigEntry](entries []T, auth *Auth, compatName string) *T {
+	if entry := ResolveIndexedCatalogOpenAICompatConfig(entries, auth, compatName); entry != nil {
+		return entry
 	}
 	hasBase := auth != nil && strings.TrimSpace(auth.Attributes["base_url"]) != ""
 	for i := range entries {

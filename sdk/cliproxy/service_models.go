@@ -93,6 +93,11 @@ func (s *Service) registerModelsForAuthWithConfigAndCacheOutcome(ctx context.Con
 	if !sdkAuth.OAuthProviderEnabled(cfg, provider) {
 		return s.unregisterModelsForAuthFenced(a, fence), nil
 	}
+	if compatDetected && liteLLMDiscoveryGroup(cfg, a) != nil {
+		// The per-key refresher owns this registration. Static and batched
+		// registration must not clear its last good list on unrelated reloads.
+		return true, nil
+	}
 	if handled, published, errPlugin := s.tryRegisterPluginModelsForAuthWithConfigFencedOutcome(ctx, cfg, a, fence, provider, authKind, excluded, opts); handled {
 		return published, errPlugin
 	}

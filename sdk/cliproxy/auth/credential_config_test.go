@@ -106,19 +106,23 @@ func TestCredentialConfigOpenAICompatibility(t *testing.T) {
 		{Name: "same", BaseURL: "https://svc.test/B"},
 	}
 	for _, tc := range []struct {
-		name, source, index, base string
-		catalog, execution        *config.OpenAICompatibility
+		name, source, index, base   string
+		catalog, execution, indexed *config.OpenAICompatibility
 	}{
-		{"same name", "config:same", "2", "https://SVC.test/B", &entries[2], &entries[2]},
-		{"stale index", "config:same", "1", "https://svc.test/B", &entries[2], &entries[1]},
-		{"disabled", "config:same", "0", "https://svc.test/A", &entries[1], &entries[1]},
-		{"untrusted index", "file", "2", "https://svc.test/A", &entries[1], &entries[1]},
-		{"removed endpoint", "config:same", "3", "https://svc.test/a", nil, &entries[1]},
+		{"same name", "config:same", "2", "https://SVC.test/B", &entries[2], &entries[2], &entries[2]},
+		{"stale index", "config:same", "1", "https://svc.test/B", &entries[2], &entries[1], nil},
+		{"disabled", "config:same", "0", "https://svc.test/A", &entries[1], &entries[1], nil},
+		{"untrusted index", "file", "2", "https://svc.test/A", &entries[1], &entries[1], nil},
+		{"removed endpoint", "config:same", "3", "https://svc.test/a", nil, &entries[1], nil},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			a := &Auth{Provider: "openai-compatibility", Attributes: map[string]string{
 				AttributeSource: tc.source, AttributeConfigIndex: tc.index, "base_url": tc.base,
 			}}
+			// Discovery must not use another group's key when an index goes stale.
+			if got := ResolveIndexedCatalogOpenAICompatConfig(entries, a, "same"); got != tc.indexed {
+				t.Errorf("indexed entry = %p, want %p", got, tc.indexed)
+			}
 			if got := ResolveCatalogOpenAICompatConfig(entries, a, "same"); got != tc.catalog {
 				t.Errorf("catalog entry = %p, want %p", got, tc.catalog)
 			}

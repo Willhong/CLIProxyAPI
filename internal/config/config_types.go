@@ -1498,6 +1498,9 @@ type OpenAICompatibility struct {
 	// Models defines the model configurations including aliases for routing.
 	Models []OpenAICompatibilityModel `yaml:"models" json:"models"`
 
+	// LiteLLMDiscovery lists ready chat routes from this credential's /model/info endpoint.
+	LiteLLMDiscovery bool `yaml:"litellm-discovery,omitempty" json:"litellm-discovery,omitempty"`
+
 	// Headers optionally adds extra HTTP headers for requests sent to this provider.
 	Headers map[string]string `yaml:"headers,omitempty" json:"headers,omitempty"`
 

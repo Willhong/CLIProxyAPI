@@ -1120,6 +1120,17 @@ upstream:
 #   # OpenAI compatibility providers
 #
 #   openai-compatibility:
+#     # Optional standalone LiteLLM gateway: use a dedicated inference key with
+#     # model/info access. Discovered names are always prefixed, even when
+#     # force-model-prefix is off. Leave models empty for discovery.
+#     - name: "LLM Console"
+#       prefix: "llmconsole"
+#       base-url: "https://gateway.example.com/v1"
+#       litellm-discovery: true # refresh every 30s; errors keep the last valid list
+#       keys:
+#         - api-key: "your-inference-key"
+#       models: []
+#
 #     - name: "openrouter" # The name of the provider; it will be used in the user agent and other places.
 #       disabled: false # optional: set to true to disable this provider without removing it
 #       prefix: "test" # optional: require calls like "test/kimi-k2" to target this provider's credentials

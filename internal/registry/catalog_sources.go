@@ -5,7 +5,9 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strings"
@@ -288,6 +290,20 @@ func (u *catalogUpdater) refreshOnDemandWithProxy(ctx context.Context, fallbackS
 }
 
 func readCatalogSource(ctx context.Context, source string) ([]byte, error) {
+	return readCatalog(ctx, source, "")
+}
+
+// ReadLiteLLMCatalog confines authenticated discovery to the inference origin.
+func ReadLiteLLMCatalog(ctx context.Context, baseURL, apiKey, proxyURL string) ([]byte, error) {
+	base, errParse := url.Parse(baseURL)
+	if errParse != nil || base.Hostname() == "" || base.User != nil || base.RawQuery != "" || base.ForceQuery || base.Fragment != "" || apiKey == "" ||
+		(base.Scheme != "https" && !(base.Scheme == "http" && net.ParseIP(base.Hostname()).IsLoopback())) {
+		return nil, errors.New("invalid LiteLLM discovery endpoint or missing key")
+	}
+	return readCatalog(withCatalogProxyURL(ctx, proxyURL), strings.TrimRight(baseURL, "/")+"/model/info", apiKey)
+}
+
+func readCatalog(ctx context.Context, source, apiKey string) ([]byte, error) {
 	var reader io.ReadCloser
 	if filepath.IsAbs(source) {
 		file, errOpen := os.Open(source)
@@ -312,6 +328,10 @@ func readCatalogSource(ctx context.Context, source string) ([]byte, error) {
 		req, errRequest := http.NewRequestWithContext(attemptCtx, http.MethodGet, source, nil)
 		if errRequest != nil {
 			return nil, errRequest
+		}
+		if apiKey != "" {
+			req.Header.Set("Authorization", "Bearer "+apiKey)
+			client.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
 		}
 		resp, errDo := client.Do(req)
 		if errDo != nil {
