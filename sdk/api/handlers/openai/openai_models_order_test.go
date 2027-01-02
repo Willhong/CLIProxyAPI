@@ -41,15 +41,16 @@ func TestOpenAIModelsResponseDeterministicOrderAcrossCacheRebuilds(t *testing.T)
 		registryRef.UnregisterClient(clientB)
 	})
 
+	// With no timestamps, the API sorts by owner and then by ID within each owner.
 	want := []string{
 		prefix + "aistudio-helium",
 		prefix + "alpha",
 		prefix + "beta",
+		prefix + "middle",
+		prefix + "zeta",
 		prefix + "codex-auto-review",
 		prefix + "gpt-5.6-terra",
 		prefix + "gpt-image-2.6-flare",
-		prefix + "middle",
-		prefix + "zeta",
 	}
 
 	handler := NewOpenAIAPIHandler(&handlers.BaseAPIHandler{})
