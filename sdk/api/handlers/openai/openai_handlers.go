@@ -25,6 +25,7 @@ import (
 	responsesconverter "github.com/router-for-me/CLIProxyAPI/v8/internal/translator/openai/openai/responses"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/util"
 	"github.com/router-for-me/CLIProxyAPI/v8/sdk/api/handlers"
+	"github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/modelcatalog"
 )
 
 // OpenAIAPIHandler contains the handlers for OpenAI API endpoints.
@@ -104,7 +105,7 @@ func (h *OpenAIAPIHandler) OpenAIModels(c *gin.Context) {
 
 		filteredModels[i] = filteredModel
 	}
-	sortModelCatalog(filteredModels)
+	modelcatalog.SortForClient(filteredModels, "")
 
 	h.WriteModelListResponse(c, h.HandlerType(), gin.H{
 		"object": "list",

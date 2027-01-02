@@ -2,8 +2,9 @@
 package models
 
 import (
-	"sort"
 	"strings"
+
+	"github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/modelcatalog"
 )
 
 const claudeDDModelPrefix = "claude-fable-5-dd-"
@@ -13,21 +14,15 @@ func BuildResponse(availableModels []map[string]any, disableCloaking bool) map[s
 	models := make([]map[string]any, len(availableModels))
 	for i, model := range availableModels {
 		models[i] = cloneModel(model)
-		if id, ok := models[i]["id"].(string); ok && !disableCloaking {
-			models[i]["id"] = EnsureClaudeModelIDPrefix(id)
+	}
+	modelcatalog.SortForClient(models, "claude")
+	if !disableCloaking {
+		for _, model := range models {
+			if id, ok := model["id"].(string); ok {
+				model["id"] = EnsureClaudeModelIDPrefix(id)
+			}
 		}
 	}
-
-	sort.SliceStable(models, func(i, j int) bool {
-		displayNameI, _ := models[i]["display_name"].(string)
-		displayNameJ, _ := models[j]["display_name"].(string)
-		if displayNameI != displayNameJ {
-			return displayNameI < displayNameJ
-		}
-		idI, _ := models[i]["id"].(string)
-		idJ, _ := models[j]["id"].(string)
-		return idI < idJ
-	})
 
 	firstID := ""
 	lastID := ""

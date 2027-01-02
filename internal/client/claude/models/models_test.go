@@ -4,10 +4,10 @@ import "testing"
 
 func TestBuildResponse(t *testing.T) {
 	availableModels := []map[string]any{
-		{"id": "claude-z", "display_name": "Zebra", "max_tokens": 64000},
+		{"id": "claude-z", "display_name": "Zebra", "max_tokens": 64000, "created_at": "2026-12-20T00:00:00Z"},
 		{"id": "gpt-4o", "display_name": "Alpha"},
 		{"id": "claude-c", "display_name": "Alpha"},
-		{"id": "claude-b", "display_name": "Beta"},
+		{"id": "claude-b", "display_name": "Beta", "created_at": "2026-12-19T00:00:00Z"},
 	}
 
 	response := BuildResponse(availableModels, false)
@@ -17,10 +17,10 @@ func TestBuildResponse(t *testing.T) {
 	}
 
 	wantIDs := []string{
+		"claude-z",
+		"claude-b",
 		"claude-c",
 		"claude-fable-5-dd-o4-tpg",
-		"claude-b",
-		"claude-z",
 	}
 	if len(models) != len(wantIDs) {
 		t.Fatalf("len(data) = %d, want %d", len(models), len(wantIDs))
@@ -30,7 +30,7 @@ func TestBuildResponse(t *testing.T) {
 			t.Fatalf("data[%d].id = %q, want %q", i, got, want)
 		}
 	}
-	if got := models[3]["max_tokens"]; got != 64000 {
+	if got := models[0]["max_tokens"]; got != 64000 {
 		t.Fatalf("max_tokens = %v, want 64000", got)
 	}
 	if got := response["has_more"]; got != false {
