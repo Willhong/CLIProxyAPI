@@ -15,14 +15,15 @@ import (
 	"time"
 
 	"github.com/MoeForge/moego/ojson"
-	kimiauth "github.com/router-for-me/CLIProxyAPI/v8/internal/auth/kimi"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/buildinfo"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/config"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/runtime/executor/helps"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/thinking"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/util"
+	sdkauth "github.com/router-for-me/CLIProxyAPI/v8/sdk/auth"
 	cliproxyauth "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/auth"
 	cliproxyexecutor "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/executor"
+	coreusage "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/usage"
 	sdktranslator "github.com/router-for-me/CLIProxyAPI/v8/sdk/translator"
 	log "github.com/sirupsen/logrus"
 )
@@ -154,7 +155,7 @@ func (e *KimiExecutor) Execute(ctx context.Context, auth *cliproxyauth.Auth, req
 		return resp, fmt.Errorf("kimi executor: failed to set model in payload: %w", err)
 	}
 
-	if err = helps.ApplyRequestThinkingDoc(doc, req, opts, from.String(), "kimi", e.Identifier()); err != nil {
+	if err = helps.ApplyRequestThinkingDocContext(ctx, doc, req, opts, from.String(), "kimi", e.Identifier()); err != nil {
 		return resp, err
 	}
 
@@ -294,7 +295,7 @@ func (e *KimiExecutor) ExecuteStream(ctx context.Context, auth *cliproxyauth.Aut
 		return nil, fmt.Errorf("kimi executor: failed to set model in payload: %w", err)
 	}
 
-	if err = helps.ApplyRequestThinkingDoc(doc, req, opts, from.String(), "kimi", e.Identifier()); err != nil {
+	if err = helps.ApplyRequestThinkingDocContext(ctx, doc, req, opts, from.String(), "kimi", e.Identifier()); err != nil {
 		return nil, err
 	}
 
@@ -572,7 +573,11 @@ func (e *KimiExecutor) ExecuteStream(ctx context.Context, auth *cliproxyauth.Aut
 }
 
 func (e *KimiExecutor) executeResponses(ctx context.Context, auth *cliproxyauth.Auth, req cliproxyexecutor.Request, opts cliproxyexecutor.Options) (resp cliproxyexecutor.Response, err error) {
-	if opts.Alt == "responses/compact" {
+	summaryState := kimiCompactionSummaryStateFromContext(ctx)
+	if summaryState != nil {
+		ctx = withoutKimiCompactionSummary(ctx)
+	}
+	if summaryState == nil && opts.Alt == "responses/compact" {
 		if opts.CompactionHooks != nil {
 			if errExpand := helps.ExpandResponsesCompactionCapsulesWithContext(ctx, &req, &opts, "kimi"); errExpand != nil {
 				return resp, compactionExpandError(errExpand)
@@ -588,7 +593,7 @@ func (e *KimiExecutor) executeResponses(ctx context.Context, auth *cliproxyauth.
 	if errExpand := helps.ExpandResponsesCompactionCapsulesWithContext(ctx, &req, &opts, "kimi"); errExpand != nil {
 		return resp, compactionExpandError(errExpand)
 	}
-	if helps.HasResponsesCompactionTriggerRequest(req, opts) {
+	if summaryState == nil && helps.HasResponsesCompactionTriggerRequest(req, opts) {
 		return e.executeKimiResponsesCompaction(ctx, auth, req, opts)
 	}
 
@@ -608,7 +613,7 @@ func (e *KimiExecutor) executeResponses(ctx context.Context, auth *cliproxyauth.
 
 	helps.SetBoolIfDifferentDoc(doc, "stream", false)
 
-	if errThinking := helps.ApplyRequestThinkingDoc(doc, req, opts, opts.SourceFormat.String(), sdktranslator.FormatCodex.String(), e.Identifier()); errThinking != nil {
+	if errThinking := helps.ApplyRequestThinkingDocContext(ctx, doc, req, opts, opts.SourceFormat.String(), sdktranslator.FormatCodex.String(), e.Identifier()); errThinking != nil {
 		return resp, errThinking
 	}
 
@@ -696,14 +701,47 @@ func (e *KimiExecutor) executeResponses(ctx context.Context, auth *cliproxyauth.
 	bridge := helps.NewApplyPatchResponsesState(opts.SourceFormat, originalRequest, originalRequest)
 	out, errTransform := bridge.Bridge.TransformNonStream(data)
 	if errTransform != nil || (len(out) == 0 && helps.ApplyPatchRequested(originalRequest)) {
-		return resp, statusErr{code: http.StatusBadGateway, msg: helps.ApplyPatchUpstreamErrorMessage}
+		patchErr := statusErr{code: http.StatusBadGateway, msg: helps.ApplyPatchUpstreamErrorMessage}
+		if summaryState != nil {
+			patchErr.requestScoped = true
+			patchErr.requestStop = true
+			err = patchErr
+			helps.RecordAPIResponseError(ctx, e.cfg, err)
+			reporter.PublishFailureWithDetail(ctx, kimiNonStreamUsageDetail(data), err)
+			return cliproxyexecutor.Response{}, err
+		}
+		return resp, patchErr
 	}
 	if responseFormat != sdktranslator.FormatOpenAIResponse {
 		var param any
 		out = sdktranslator.TranslateNonStream(ctx, sdktranslator.FormatOpenAIResponse, responseFormat, req.Model, originalRequest, body, out, &param)
 		if helps.ApplyPatchTranslationError(param) != nil || len(out) == 0 {
-			return cliproxyexecutor.Response{}, statusErr{code: http.StatusBadGateway, msg: helps.ApplyPatchUpstreamErrorMessage}
+			patchErr := statusErr{code: http.StatusBadGateway, msg: helps.ApplyPatchUpstreamErrorMessage}
+			if summaryState != nil {
+				patchErr.requestScoped = true
+				patchErr.requestStop = true
+				err = patchErr
+				helps.RecordAPIResponseError(ctx, e.cfg, err)
+				reporter.PublishFailureWithDetail(ctx, kimiNonStreamUsageDetail(data), err)
+				return cliproxyexecutor.Response{}, err
+			}
+			return cliproxyexecutor.Response{}, patchErr
 		}
+	}
+	if summaryState != nil {
+		compactedPayload, errBuild := helps.BuildResponsesCompactionResponseFromSummaryWithHooks(ctx, summaryState.provider, req.Model, summaryState.baseModel, summaryState.compactionOpts, summaryState.decision, out)
+		if errBuild != nil {
+			err = statusErr{code: http.StatusBadGateway, msg: errBuild.Error(), requestScoped: true, requestStop: true}
+			helps.RecordAPIResponseError(ctx, e.cfg, err)
+			reporter.PublishFailureWithDetail(ctx, kimiNonStreamUsageDetail(data), err)
+			return cliproxyexecutor.Response{}, err
+		}
+		reporter.Publish(ctx, kimiNonStreamUsageDetail(data))
+		resp = cliproxyexecutor.Response{
+			Payload: compactedPayload,
+			Headers: helps.MergeCompactionHeaders(httpResp.Header.Clone(), summaryState.decision.Headers),
+		}
+		return resp, nil
 	}
 	if usage, ok := helps.ParseCodexUsage(data); ok && (usage.TotalTokens > 0 || usage.InputTokens > 0) {
 		reporter.Publish(ctx, usage)
@@ -742,7 +780,7 @@ func (e *KimiExecutor) executeResponsesStream(ctx context.Context, auth *cliprox
 
 	helps.SetBoolIfDifferentDoc(doc, "stream", true)
 
-	if errThinking := helps.ApplyRequestThinkingDoc(doc, req, opts, opts.SourceFormat.String(), sdktranslator.FormatCodex.String(), e.Identifier()); errThinking != nil {
+	if errThinking := helps.ApplyRequestThinkingDocContext(ctx, doc, req, opts, opts.SourceFormat.String(), sdktranslator.FormatCodex.String(), e.Identifier()); errThinking != nil {
 		return nil, errThinking
 	}
 
@@ -1176,18 +1214,106 @@ func (e *KimiExecutor) executeKimiResponsesCompactionWithDecision(ctx context.Co
 	summaryOpts.ResponseFormat = sdktranslator.FormatOpenAIResponse
 	summaryOpts.CompactionHooks = nil
 
-	summaryResp, errSummary := e.executeResponses(ctx, auth, summaryReq, summaryOpts)
-	if errSummary != nil {
-		return resp, errSummary
+	return e.executeResponses(withKimiCompactionSummary(ctx, "kimi", baseModel, opts, decision), auth, summaryReq, summaryOpts)
+}
+
+type kimiCompactionSummaryContextKey struct{}
+
+type kimiCompactionSummaryState struct {
+	provider       string
+	baseModel      string
+	compactionOpts cliproxyexecutor.Options
+	decision       cliproxyexecutor.CompactionHookResponse
+}
+
+func withKimiCompactionSummary(ctx context.Context, provider, baseModel string, compactionOpts cliproxyexecutor.Options, decision cliproxyexecutor.CompactionHookResponse) context.Context {
+	if ctx == nil {
+		ctx = context.Background()
 	}
-	respPayload, errBuild := helps.BuildResponsesCompactionResponseFromSummaryWithHooks(ctx, "kimi", req.Model, baseModel, opts, decision, summaryResp.Payload)
-	if errBuild != nil {
-		return resp, statusErr{code: http.StatusBadGateway, msg: errBuild.Error()}
+	decisionCopy := decision
+	decisionCopy.Headers = decision.Headers.Clone()
+	return context.WithValue(ctx, kimiCompactionSummaryContextKey{}, &kimiCompactionSummaryState{
+		provider:       provider,
+		baseModel:      baseModel,
+		compactionOpts: compactionOpts,
+		decision:       decisionCopy,
+	})
+}
+
+func withoutKimiCompactionSummary(ctx context.Context) context.Context {
+	if ctx == nil {
+		ctx = context.Background()
 	}
-	return cliproxyexecutor.Response{
-		Payload: respPayload,
-		Headers: helps.MergeCompactionHeaders(summaryResp.Headers, decision.Headers),
-	}, nil
+	return context.WithValue(ctx, kimiCompactionSummaryContextKey{}, (*kimiCompactionSummaryState)(nil))
+}
+
+func kimiCompactionSummaryStateFromContext(ctx context.Context) *kimiCompactionSummaryState {
+	if ctx == nil {
+		return nil
+	}
+	state, _ := ctx.Value(kimiCompactionSummaryContextKey{}).(*kimiCompactionSummaryState)
+	return state
+}
+
+func kimiNonZeroInt64Ptr(p *int64) bool {
+	return p != nil && *p != 0
+}
+
+func kimiUsageDetailHasTokens(d coreusage.Detail) bool {
+	return d.InputTokens != 0 ||
+		d.OutputTokens != 0 ||
+		d.ReasoningTokens != 0 ||
+		d.CachedTokens != 0 ||
+		d.CacheReadTokens != 0 ||
+		d.CacheCreationTokens != 0 ||
+		d.TotalTokens != 0 ||
+		d.TokenBreakdown.TotalTokens != 0 ||
+		kimiNonZeroInt64Ptr(d.CacheCreation5mTokens) ||
+		kimiNonZeroInt64Ptr(d.CacheCreation30mTokens) ||
+		kimiNonZeroInt64Ptr(d.CacheCreation1hTokens) ||
+		kimiNonZeroInt64Ptr(d.CacheCreation12hTokens) ||
+		kimiNonZeroInt64Ptr(d.TextInputTokens) ||
+		kimiNonZeroInt64Ptr(d.ImageInputTokens) ||
+		kimiNonZeroInt64Ptr(d.AudioInputTokens) ||
+		kimiNonZeroInt64Ptr(d.VideoInputTokens) ||
+		kimiNonZeroInt64Ptr(d.FileInputTokens) ||
+		kimiNonZeroInt64Ptr(d.CachedTextTokens) ||
+		kimiNonZeroInt64Ptr(d.CachedImageTokens) ||
+		kimiNonZeroInt64Ptr(d.CachedAudioTokens) ||
+		kimiNonZeroInt64Ptr(d.TextOutputTokens) ||
+		kimiNonZeroInt64Ptr(d.ImageOutputTokens) ||
+		kimiNonZeroInt64Ptr(d.AudioOutputTokens) ||
+		kimiNonZeroInt64Ptr(d.AcceptedPredictionTokens) ||
+		kimiNonZeroInt64Ptr(d.RejectedPredictionTokens)
+}
+
+func kimiUsageDetailHasStructured(d coreusage.Detail) bool {
+	return d.CacheDetails != nil ||
+		d.ToolUsageDetails != nil ||
+		d.CostDetails != nil ||
+		d.WebSearchRequests != nil ||
+		d.ImageCount != nil
+}
+
+func kimiNonStreamUsageDetail(data []byte) coreusage.Detail {
+	codexDetail, codexOK := helps.ParseCodexUsage(data)
+	openAIDetail := helps.ParseOpenAIUsage(data)
+	if codexOK && kimiUsageDetailHasTokens(codexDetail) {
+		return codexDetail
+	}
+	if kimiUsageDetailHasTokens(openAIDetail) {
+		return openAIDetail
+	}
+	if codexOK && kimiUsageDetailHasStructured(codexDetail) {
+		return codexDetail
+	}
+	if kimiUsageDetailHasStructured(openAIDetail) {
+		return openAIDetail
+	}
+	if codexOK {
+		return codexDetail
+	}
+	return openAIDetail
 }
 
 func (e *KimiExecutor) executeKimiResponsesCompactionStream(ctx context.Context, auth *cliproxyauth.Auth, req cliproxyexecutor.Request, opts cliproxyexecutor.Options) (*cliproxyexecutor.StreamResult, error) {
@@ -1198,7 +1324,7 @@ func (e *KimiExecutor) executeKimiResponsesCompactionStream(ctx context.Context,
 	}
 	chunks, errChunks := helps.BuildResponsesCompactionStreamChunksFromResponse(baseModel, summaryResp.Payload)
 	if errChunks != nil {
-		return nil, statusErr{code: http.StatusBadGateway, msg: errChunks.Error()}
+		return nil, statusErr{code: http.StatusBadGateway, msg: errChunks.Error(), requestScoped: true, requestStop: true}
 	}
 	out := make(chan cliproxyexecutor.StreamChunk, len(chunks))
 	for _, chunk := range chunks {
@@ -1528,71 +1654,8 @@ func (e *KimiExecutor) Refresh(ctx context.Context, auth *cliproxyauth.Auth) (*c
 	if auth == nil {
 		return nil, fmt.Errorf("kimi executor: auth is nil")
 	}
-	// Expect refresh_token in metadata for OAuth-based accounts
-	var refreshToken string
-	if auth.Metadata != nil {
-		if v, ok := auth.Metadata["refresh_token"].(string); ok && strings.TrimSpace(v) != "" {
-			refreshToken = v
-		}
-	}
-	if strings.TrimSpace(refreshToken) == "" {
-		// Nothing to refresh
-		return auth, nil
-	}
-
-	domain := kimiauth.ResolveKimiDomainFromAuth(auth)
-	client := kimiauth.NewDeviceFlowClientWithDomainDeviceIDAndProxyURL(e.cfg, domain, resolveKimiDeviceID(auth), auth.ProxyURL)
-	if httpClient := helps.NewProxyAwareHTTPClient(ctx, e.cfg, auth, 30*time.Second); httpClient != nil {
-		client.SetHTTPClient(httpClient)
-	}
-	td, err := client.RefreshToken(ctx, refreshToken)
-	if err != nil {
-		return nil, err
-	}
-	if auth.Metadata == nil {
-		auth.Metadata = make(map[string]any)
-	}
-	auth.Metadata["access_token"] = td.AccessToken
-	if td.RefreshToken != "" {
-		auth.Metadata["refresh_token"] = td.RefreshToken
-	}
-	if td.ExpiresAt > 0 {
-		exp := time.Unix(td.ExpiresAt, 0).UTC().Format(time.RFC3339)
-		auth.Metadata["expired"] = exp
-	}
-	if currentType, ok := auth.Metadata["type"].(string); !ok || currentType == "" {
-		if kimiauth.IsKimiAIDomain(domain) {
-			auth.Metadata["type"] = "kimi-ai"
-		} else {
-			auth.Metadata["type"] = "kimi"
-		}
-	}
-	if _, ok := auth.Metadata["domain"]; !ok {
-		auth.Metadata["domain"] = domain
-	}
-	if _, ok := auth.Metadata["base_url"]; !ok {
-		auth.Metadata["base_url"] = helps.ResolveKimiBaseURL(auth)
-	}
-	if storage, ok := auth.Storage.(*kimiauth.KimiTokenStorage); ok && storage != nil {
-		newStorage := *storage
-		newStorage.AccessToken = td.AccessToken
-		if td.RefreshToken != "" {
-			newStorage.RefreshToken = td.RefreshToken
-		}
-		if td.ExpiresAt > 0 {
-			newStorage.Expired = time.Unix(td.ExpiresAt, 0).UTC().Format(time.RFC3339)
-		}
-		if newStorage.Domain == "" {
-			newStorage.Domain = domain
-		}
-		if newStorage.BaseURL == "" {
-			newStorage.BaseURL = helps.ResolveKimiBaseURL(auth)
-		}
-		auth.Storage = &newStorage
-	}
-	now := time.Now().Format(time.RFC3339)
-	auth.Metadata["last_refresh"] = now
-	return auth, nil
+	client := helps.NewProxyAwareHTTPClient(ctx, e.cfg, auth, 30*time.Second)
+	return sdkauth.RefreshKimi(ctx, e.cfg, auth, client)
 }
 
 // applyKimiHeaders sets required headers for Kimi API requests.
@@ -1614,49 +1677,10 @@ func applyKimiHeaders(r *http.Request, token string, stream bool) {
 	r.Header.Set("Accept", "application/json")
 }
 
-func resolveKimiDeviceIDFromAuth(auth *cliproxyauth.Auth) string {
-	if auth == nil || auth.Metadata == nil {
-		return ""
-	}
-
-	deviceIDRaw, ok := auth.Metadata["device_id"]
-	if !ok {
-		return ""
-	}
-
-	deviceID, ok := deviceIDRaw.(string)
-	if !ok {
-		return ""
-	}
-
-	return strings.TrimSpace(deviceID)
-}
-
-func resolveKimiDeviceIDFromStorage(auth *cliproxyauth.Auth) string {
-	if auth == nil {
-		return ""
-	}
-
-	storage, ok := auth.Storage.(*kimiauth.KimiTokenStorage)
-	if !ok || storage == nil {
-		return ""
-	}
-
-	return strings.TrimSpace(storage.DeviceID)
-}
-
-func resolveKimiDeviceID(auth *cliproxyauth.Auth) string {
-	deviceID := resolveKimiDeviceIDFromAuth(auth)
-	if deviceID != "" {
-		return deviceID
-	}
-	return resolveKimiDeviceIDFromStorage(auth)
-}
-
 func applyKimiHeadersWithAuth(r *http.Request, token string, stream bool, auth *cliproxyauth.Auth) {
 	applyKimiHeaders(r, token, stream)
 
-	if deviceID := resolveKimiDeviceID(auth); deviceID != "" {
+	if deviceID := sdkauth.KimiDeviceID(auth); deviceID != "" {
 		r.Header.Set("X-Msh-Device-Id", deviceID)
 	}
 }

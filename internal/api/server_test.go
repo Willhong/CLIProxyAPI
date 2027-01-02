@@ -12,6 +12,7 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -25,7 +26,6 @@ import (
 	"github.com/google/uuid"
 	"github.com/gorilla/websocket"
 	managementHandlers "github.com/router-for-me/CLIProxyAPI/v8/internal/api/handlers/management"
-	claudemodels "github.com/router-for-me/CLIProxyAPI/v8/internal/client/claude/models"
 	codexmodels "github.com/router-for-me/CLIProxyAPI/v8/internal/client/codex/models"
 	proxyconfig "github.com/router-for-me/CLIProxyAPI/v8/internal/config"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/home"
@@ -39,6 +39,7 @@ import (
 	"github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/auth"
 	"github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/executionregistry"
 	coreexecutor "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/executor"
+	"github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/modelcatalog"
 	coreusage "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/usage"
 	sdkconfig "github.com/router-for-me/CLIProxyAPI/v8/sdk/config"
 	"github.com/router-for-me/CLIProxyAPI/v8/sdk/pluginapi"
@@ -1578,7 +1579,7 @@ func TestManagementResponseExposesPluginSupportHeaderForCORS(t *testing.T) {
 	t.Setenv("MANAGEMENT_PASSWORD", "test-management-key")
 
 	server := newTestServer(t)
-	req := httptest.NewRequest(http.MethodGet, "/v0/management/config", nil)
+	req := httptest.NewRequest(http.MethodGet, "/v8/management/config", nil)
 	req.Header.Set("Origin", "http://127.0.0.1:5173")
 	rr := httptest.NewRecorder()
 	server.engine.ServeHTTP(rr, req)
@@ -1612,9 +1613,9 @@ func TestOAuthCallbackRouteSkipsManagementKeyMiddleware(t *testing.T) {
 	if errRegister := managementHandlers.RegisterPluginOAuthSession(state, "gemini-cli", nil); errRegister != nil {
 		t.Fatalf("register plugin oauth session: %v", errRegister)
 	}
-	defer managementHandlers.CompleteOAuthSession(state)
+	defer managementHandlers.CancelOAuthSession(state)
 
-	req := httptest.NewRequest(http.MethodGet, "/v0/management/oauth-callback?state="+state+"&code=test-code", nil)
+	req := httptest.NewRequest(http.MethodGet, "/v8/management/oauth/callback?state="+state+"&code=test-code", nil)
 	rr := httptest.NewRecorder()
 	server.engine.ServeHTTP(rr, req)
 
@@ -1667,14 +1668,14 @@ func TestManagementUsageRequiresManagementAuthAndPopsArray(t *testing.T) {
 	redisqueue.Enqueue([]byte(`{"id":1}`))
 	redisqueue.Enqueue([]byte(`{"id":2}`))
 
-	missingKeyReq := httptest.NewRequest(http.MethodGet, "/v0/management/usage-queue?count=2", nil)
+	missingKeyReq := httptest.NewRequest(http.MethodGet, "/v8/management/observability/usage/queue?count=2", nil)
 	missingKeyRR := httptest.NewRecorder()
 	server.engine.ServeHTTP(missingKeyRR, missingKeyReq)
 	if missingKeyRR.Code != http.StatusUnauthorized {
 		t.Fatalf("missing key status = %d, want %d body=%s", missingKeyRR.Code, http.StatusUnauthorized, missingKeyRR.Body.String())
 	}
 
-	legacyReq := httptest.NewRequest(http.MethodGet, "/v0/management/usage?count=2", nil)
+	legacyReq := httptest.NewRequest(http.MethodGet, "/v0/management/usage-queue?count=2", nil)
 	legacyReq.Header.Set("Authorization", "Bearer test-management-key")
 	legacyRR := httptest.NewRecorder()
 	server.engine.ServeHTTP(legacyRR, legacyReq)
@@ -1682,7 +1683,7 @@ func TestManagementUsageRequiresManagementAuthAndPopsArray(t *testing.T) {
 		t.Fatalf("legacy usage status = %d, want %d body=%s", legacyRR.Code, http.StatusNotFound, legacyRR.Body.String())
 	}
 
-	authReq := httptest.NewRequest(http.MethodGet, "/v0/management/usage-queue?count=2", nil)
+	authReq := httptest.NewRequest(http.MethodGet, "/v8/management/observability/usage/queue?count=2", nil)
 	authReq.Header.Set("Authorization", "Bearer test-management-key")
 	authRR := httptest.NewRecorder()
 	server.engine.ServeHTTP(authRR, authReq)
@@ -1820,7 +1821,7 @@ func TestHomeEnabledHidesManagementEndpointsAndControlPanel(t *testing.T) {
 	server.cfg.Home.Enabled = true
 
 	t.Run("management endpoints return 404", func(t *testing.T) {
-		req := httptest.NewRequest(http.MethodGet, "/v0/management/config", nil)
+		req := httptest.NewRequest(http.MethodGet, "/v8/management/config", nil)
 		req.Header.Set("Authorization", "Bearer test-management-key")
 		rr := httptest.NewRecorder()
 		server.engine.ServeHTTP(rr, req)
@@ -1931,7 +1932,10 @@ func TestExampleAPIKeySafeModeShowsWarningAndKeepsManagement(t *testing.T) {
 	})
 
 	t.Run("management endpoints still work", func(t *testing.T) {
-		req := httptest.NewRequest(http.MethodGet, "/v0/management/config", nil)
+		if errWrite := os.WriteFile(server.configFilePath, []byte("port: 8317\n"), 0o600); errWrite != nil {
+			t.Fatal(errWrite)
+		}
+		req := httptest.NewRequest(http.MethodGet, "/v8/management/config", nil)
 		req.Header.Set("Authorization", "Bearer test-management-key")
 		rr := httptest.NewRecorder()
 		server.engine.ServeHTTP(rr, req)
@@ -2019,17 +2023,17 @@ func TestModelsDispatchByAnthropicVersionHeader(t *testing.T) {
 			switch id {
 			case "claude-sonnet-4-6":
 				claudeModel = m
-			case "claude-fable-5-dd-o4-tpg":
+			case "claude-external-dd-o4-tpg":
 				rewrittenModel = m
-			case "gpt-4o", "claude-gpt-4o":
-				t.Fatalf("expected non-claude model id to be rewritten as claude-fable-5-dd-<reversed>, got %q", id)
+			case "gpt-4o", "claude-gpt-4o", "claude-fable-5-dd-o4-tpg":
+				t.Fatalf("expected non-claude model id to be rewritten as claude-external-dd-<reversed>, got %q", id)
 			}
 		}
 		if claudeModel == nil {
 			t.Fatalf("expected claude-sonnet-4-6 in response, got %s", rr.Body.String())
 		}
 		if rewrittenModel == nil {
-			t.Fatalf("expected claude-fable-5-dd-o4-tpg in response, got %s", rr.Body.String())
+			t.Fatalf("expected claude-external-dd-o4-tpg in response, got %s", rr.Body.String())
 		}
 		for _, field := range []string{"max_input_tokens", "max_tokens", "display_name"} {
 			if _, ok := claudeModel[field]; !ok {
@@ -2068,7 +2072,7 @@ func TestModelsDispatchByAnthropicVersionHeader(t *testing.T) {
 			if id, _ := m["id"].(string); id == "gpt-4o" {
 				foundRawGPT = true
 			}
-			if id, _ := m["id"].(string); id == "claude-gpt-4o" || id == "claude-fable-5-dd-o4-tpg" {
+			if id, _ := m["id"].(string); id == "claude-gpt-4o" || id == "claude-fable-5-dd-o4-tpg" || id == "claude-external-dd-o4-tpg" {
 				t.Fatalf("did not expect Anthropic id rewrite on OpenAI format models, got %v", m)
 			}
 		}
@@ -2118,7 +2122,7 @@ func TestClaudeModelListCloakingConfigHotReload(t *testing.T) {
 		t.Fatalf("model %q not found in response: %s", want, recorder.Body.String())
 	}
 
-	assertModelID(claudemodels.EnsureClaudeModelIDPrefix(modelID))
+	assertModelID(modelcatalog.ClaudeModelID(modelID))
 
 	updatedCfg := *server.cfg
 	updatedCfg.SDKConfig = server.cfg.SDKConfig
@@ -2943,6 +2947,83 @@ func TestHomeCodexModels_MaxContextLength(t *testing.T) {
 	formatted := formatHomeCodexModel(entries[0])
 	if got := formatted["max_context_length"]; got != 524288 {
 		t.Fatalf("formatHomeCodexModel max_context_length = %v, want 524288", got)
+	}
+}
+
+func TestHomeCodexModels_InputModalities(t *testing.T) {
+	entries, errDecode := decodeHomeModels([]byte(`{
+		"codex": [
+			{"id": "gpt-6.3-astra", "supportedInputModalities": ["text", "image", "audio"]},
+			{"id": "shared-astra", "supportedInputModalities": ["text", "image", "audio"]},
+			{"id": "partial-astra", "supportedInputModalities": ["text", "image", "audio"]},
+			{"id": "undeclared-mixed-astra", "name": "gpt-6.3-astra"}
+		],
+		"copilot": [
+			{"id": "shared-astra", "supportedInputModalities": ["text", "image"]},
+			{"id": "partial-astra"},
+			{"id": "undeclared-mixed-astra", "name": "gpt-6.3-astra"},
+			{"id": "copilot-only-undeclared-astra", "name": "gpt-6.3-astra"}
+		]
+	}`))
+	if errDecode != nil {
+		t.Fatalf("decodeHomeModels error = %v", errDecode)
+	}
+
+	formatted := make(map[string]map[string]any, len(entries))
+	for _, entry := range entries {
+		formatted[entry.id] = formatHomeCodexModel(entry)
+	}
+
+	if got, ok := formatted["gpt-6.3-astra"]["supportedInputModalities"].([]string); !ok || !slices.Equal(got, []string{"text", "image", "audio"}) {
+		t.Fatalf("gpt-6.3-astra supportedInputModalities = %#v, want [text image audio]", formatted["gpt-6.3-astra"]["supportedInputModalities"])
+	}
+	if got, ok := formatted["shared-astra"]["supportedInputModalities"].([]string); !ok || !slices.Equal(got, []string{"text", "image"}) {
+		t.Fatalf("shared-astra supportedInputModalities = %#v, want [text image]", formatted["shared-astra"]["supportedInputModalities"])
+	}
+	if got, ok := formatted["partial-astra"]["supportedInputModalities"].([]string); !ok || !slices.Equal(got, []string{"text", "image"}) {
+		t.Fatalf("partial-astra supportedInputModalities = %#v, want [text image]", formatted["partial-astra"]["supportedInputModalities"])
+	}
+	if got, ok := formatted["undeclared-mixed-astra"]["supportedInputModalities"].([]string); !ok || !slices.Equal(got, []string{"text", "image"}) {
+		t.Fatalf("undeclared-mixed-astra supportedInputModalities = %#v, want [text image]", formatted["undeclared-mixed-astra"]["supportedInputModalities"])
+	}
+	if got, ok := formatted["copilot-only-undeclared-astra"]["supportedInputModalities"].([]string); !ok || !slices.Equal(got, []string{"text", "image"}) {
+		t.Fatalf("copilot-only-undeclared-astra supportedInputModalities = %#v, want [text image]", formatted["copilot-only-undeclared-astra"]["supportedInputModalities"])
+	}
+
+	aliasedEntries, errAliased := decodeHomeModels([]byte(`{
+		"codex": [
+			{"id": "gpt-6.3-astra", "name": "custom-unknown-model"}
+		]
+	}`))
+	if errAliased != nil || len(aliasedEntries) != 1 {
+		t.Fatalf("decodeHomeModels aliased = %+v, err = %v", aliasedEntries, errAliased)
+	}
+	aliasedFormatted := formatHomeCodexModel(aliasedEntries[0])
+	if got, ok := aliasedFormatted["supportedInputModalities"].([]string); !ok || !slices.Equal(got, []string{"text", "image"}) {
+		t.Fatalf("aliased undeclared codex supportedInputModalities = %#v, want [text image]", aliasedFormatted["supportedInputModalities"])
+	}
+
+	crossChannelEntries, errCross := decodeHomeModels([]byte(`{
+		"codex": [
+			{"id": "gemini-2.5-pro"}
+		]
+	}`))
+	if errCross != nil || len(crossChannelEntries) != 1 {
+		t.Fatalf("decodeHomeModels crossChannel = %+v, err = %v", crossChannelEntries, errCross)
+	}
+	crossFormatted := formatHomeCodexModel(crossChannelEntries[0])
+	if got, ok := crossFormatted["supportedInputModalities"].([]string); !ok || !slices.Equal(got, []string{"text", "image"}) {
+		t.Fatalf("cross-channel undeclared codex supportedInputModalities = %#v, want [text image]", crossFormatted["supportedInputModalities"])
+	}
+
+	resp := codexmodels.BuildResponseForClient([]map[string]any{formatted["gpt-6.3-astra"]}, nil, false, "0.177.4")
+	models, okModels := resp["models"].([]map[string]any)
+	if !okModels || len(models) != 1 {
+		t.Fatalf("models = %#v, want 1 model", resp["models"])
+	}
+	mods, okMods := models[0]["input_modalities"].([]any)
+	if !okMods || len(mods) != 3 || mods[0] != "text" || mods[1] != "image" || mods[2] != "audio" {
+		t.Fatalf("gpt-6.3-astra input_modalities = %#v, want [text image audio]", models[0]["input_modalities"])
 	}
 }
 
@@ -4173,4 +4254,87 @@ func testServerResponsesWebsocketReauthorizesEachTurn(t *testing.T, requestLog b
 			t.Error("expected a completed request log for the revoked credential")
 		}
 	})
+}
+
+func TestHomePiModelsOpenAIGrammarToolsDistinctFromBridgedApplyPatch(t *testing.T) {
+	server := newTestServer(t)
+	server.cfg.Home.Enabled = true
+	engine := gin.New()
+	engine.GET("/v1/models", server.unifiedModelsHandler(nil, nil))
+	manager := server.handlers.AuthManager
+	cfg := &proxyconfig.Config{}
+	manager.RegisterExecutor(executor.NewCodexAutoExecutor(cfg))
+	manager.RegisterExecutor(executor.NewOpenAICompatExecutor("home-custom", cfg))
+
+	client := newHomeCatalogClient(t, `{
+		"codex":[
+			{"id":"gpt-5.5"},
+			{"id":"gpt-reserve"},
+			{"id":"gpt-image-2"},
+			{"id":"home-grammar-mixed"},
+			{"id":"gpt-6-astra","supportedInputModalities":["text"]},
+			{"id":"gpt-6-astra","supportedInputModalities":["image"]},
+			{"id":"gpt-6-sol","supportedInputModalities":["text"],"supportedOutputModalities":["image"]},
+			{"id":"gpt-6-luna","type":"openai-image"},
+			{"id":"gpt-5.6-sol","name":"gpt-image-2"}
+		],
+		"home-custom":[{"id":"home-grammar-bridged"},{"id":"home-grammar-mixed"},{"id":"team/gpt-5.5"}]
+	}`)
+	previousHome := home.Current()
+	home.SetCurrent(client)
+	t.Cleanup(func() { home.SetCurrent(previousHome) })
+
+	for _, enableApplyPatch := range []bool{false, true} {
+		server.cfg.Client.Codex.EnableApplyPatch = enableApplyPatch
+		t.Run(fmt.Sprintf("enable-apply-patch=%t", enableApplyPatch), func(t *testing.T) {
+			req := httptest.NewRequest(http.MethodGet, "/v1/models?client_version=pi", nil)
+			req.Header.Set("Authorization", "Bearer test-key")
+			recorder := httptest.NewRecorder()
+			engine.ServeHTTP(recorder, req)
+			if recorder.Code != http.StatusOK {
+				t.Fatalf("status = %d, body=%s", recorder.Code, recorder.Body.String())
+			}
+			var response struct {
+				Models []map[string]any `json:"models"`
+			}
+			if errUnmarshal := json.Unmarshal(recorder.Body.Bytes(), &response); errUnmarshal != nil {
+				t.Fatalf("decode Home catalog: %v", errUnmarshal)
+			}
+			entries := make(map[string]map[string]any, len(response.Models))
+			for _, entry := range response.Models {
+				entries[entry["slug"].(string)] = entry
+			}
+			for _, id := range []string{"gpt-5.5", "gpt-reserve"} {
+				if got, ok := entries[id]["supports_openai_grammar_tools"]; !ok || got != true {
+					t.Errorf("%s supports_openai_grammar_tools = %#v (present %t), want true", id, got, ok)
+				}
+			}
+			for _, id := range []string{"gpt-image-2", "home-grammar-bridged", "home-grammar-mixed", "team/gpt-5.5", "gpt-6-astra", "gpt-6-sol", "gpt-6-luna", "gpt-5.6-sol"} {
+				if got, ok := entries[id]["supports_openai_grammar_tools"]; !ok || got != false {
+					t.Errorf("%s supports_openai_grammar_tools = %#v (present %t), want false", id, got, ok)
+				}
+			}
+			if enableApplyPatch {
+				for _, id := range []string{"home-grammar-bridged", "home-grammar-mixed", "team/gpt-5.5"} {
+					if got := entries[id]["apply_patch_tool_type"]; got != "freeform" {
+						t.Errorf("%s apply_patch_tool_type = %#v, want freeform", id, got)
+					}
+				}
+			}
+		})
+	}
+
+	server.cfg.Client.Codex.EnableApplyPatch = true
+	for _, version := range []string{"", "0.153.4", "cpa", "PI"} {
+		req := httptest.NewRequest(http.MethodGet, "/v1/models?client_version="+version, nil)
+		req.Header.Set("Authorization", "Bearer test-key")
+		recorder := httptest.NewRecorder()
+		engine.ServeHTTP(recorder, req)
+		if recorder.Code != http.StatusOK {
+			t.Fatalf("version %q status = %d", version, recorder.Code)
+		}
+		if strings.Contains(recorder.Body.String(), "supports_openai_grammar_tools") {
+			t.Errorf("version %q leaked supports_openai_grammar_tools", version)
+		}
+	}
 }

@@ -209,7 +209,7 @@ func (s *ObjectTokenStore) Save(ctx context.Context, auth *cliproxyauth.Auth) (s
 		return "", fmt.Errorf("object store: create auth directory: %w", err)
 	}
 
-	if handled, errCodex := cliproxyauth.PersistCodexAuthFile(ctx, path, auth); handled {
+	if handled, errCodex := cliproxyauth.StageCodexAuthFile(ctx, path, auth); handled {
 		if errCodex != nil {
 			return "", errCodex
 		}
@@ -267,6 +267,7 @@ func (s *ObjectTokenStore) Save(ctx context.Context, auth *cliproxyauth.Auth) (s
 	if err = s.uploadAuth(ctx, path); err != nil {
 		return "", err
 	}
+	auth.CommitCodexRefresh()
 	if legacyPath := cliproxyauth.LegacyExtensionlessAuthPath(auth, path, s.authDir, origFileName); legacyPath != "" {
 		remoteDeleted := true
 		if s.client != nil || s.deleteObjectFn != nil {
@@ -688,6 +689,7 @@ func (s *ObjectTokenStore) readAuthFile(path, baseDir string) (*cliproxyauth.Aut
 	if email := strings.TrimSpace(valueAsString(metadata["email"])); email != "" {
 		attr["email"] = email
 	}
+	lastRefreshedAt, _ := cliproxyauth.LastRefreshTimestampFromMetadata(metadata)
 	auth := &cliproxyauth.Auth{
 		ID:               rel,
 		Provider:         provider,
@@ -698,14 +700,18 @@ func (s *ObjectTokenStore) readAuthFile(path, baseDir string) (*cliproxyauth.Aut
 		Metadata:         metadata,
 		CreatedAt:        info.ModTime(),
 		UpdatedAt:        info.ModTime(),
-		LastRefreshedAt:  time.Time{},
+		LastRefreshedAt:  lastRefreshedAt,
 		NextRefreshAfter: time.Time{},
+	}
+	if kind := cliproxyauth.ResolveFileAuthKind(auth); kind != "" {
+		auth.Attributes[cliproxyauth.AttributeAuthKind] = kind
 	}
 	cliproxyauth.ApplyCustomHeadersFromMetadata(auth)
 	if disabled, ok := metadata["disabled"].(bool); ok && disabled {
 		auth.Disabled = true
 		auth.Status = cliproxyauth.StatusDisabled
 	}
+	auth.RecordCodexOuterBaseline()
 	return auth, nil
 }
 

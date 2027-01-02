@@ -1,19 +1,17 @@
 # v8 Management API
 
-The base path is `/v8/management`. Configuration endpoints follow the structure in
-[config.example.yaml](../config.example.yaml); operational endpoints are grouped
-by function. The existing `/v0/management` API remains supported. Its reference is
-available in the [management API guide](https://help.router-for.me/management/api).
+The built-in management API uses `/v8/management`. Configuration endpoints follow
+[config.example.yaml](../config.example.yaml). Operational endpoints are grouped
+by function. Only [plugin routes](#plugin-compatibility) remain under `/v0`.
 
 ## Access
 
-The v8 endpoints use the same management key and remote-access policy as v0.
 Send `Authorization: Bearer <management-key>` or `X-Management-Key: <management-key>`.
 OAuth callbacks validate a pending login state and do not require a management-key
-header. Home mode disables local management endpoints for both versions.
+header. Home mode disables local management endpoints, including plugin routes.
 
 Authenticated management responses include `X-CPA-SERVER-ID` when an identity
-is available, including on v0 routes that use the management key. Cross-origin
+is available, including on authenticated plugin routes. Cross-origin
 clients can read the header. Authentication failures, CORS preflights, OAuth
 callbacks without key authentication, and non-management routes do not expose it.
 
@@ -34,13 +32,16 @@ All paths below are relative to `/v8/management`.
 | Path | Methods | Description |
 | --- | --- | --- |
 | `/config` | GET, PUT, PATCH | Read, replace, or merge the complete configuration as JSON. |
-| `/config.yaml` | GET, PUT | Read or replace the complete configuration as YAML. |
+| `/config.yaml` | GET, PUT | Read or replace the complete configuration as YAML. Pass `?raw=true` on GET to read the exact stored file bytes untouched. |
 | `/config/<section>/<field>` | GET, PUT, PATCH, DELETE | Read or modify a section or field using its path in the v8 tree. |
 
 GET renders the persisted configuration in the v8 layout without migrating the
-file or adding omitted runtime defaults. Successful v8 configuration writes save
-the latest layout; reads and rejected writes leave the file unchanged.
-Historical v8 paths and request bodies remain accepted as aliases.
+file or adding omitted runtime defaults. Pass `raw=true` (or `raw=1`) to
+`GET /config.yaml` to return the exact stored configuration file bytes without
+v8 projection, migration, comment rewriting, or YAML re-encoding. Successful v8
+configuration writes save the latest layout; reads and rejected writes leave the
+file unchanged. Historical v8 paths and request bodies remain accepted as
+aliases.
 
 `server.server-id` is a nonzero, hyphenated UUID. Successful v8 writes trim and
 lowercase an explicit UUID. If the resulting identity is missing, null, blank,
@@ -193,11 +194,22 @@ retain the corresponding business operation's fields.
 | `/oauth/status?state=<state>` | GET | Get login status. |
 | `/oauth/session?state=<state>` | DELETE | Cancel a login session. |
 | `/oauth/callback` | GET, POST | Submit an OAuth callback. |
-| `/plugins` | GET | List installed plugins. |
+| `/plugins` | GET | List installed plugins (registered entries include runtime `priority`, `fused`, `artifact_sha256`, `runtime_generation`, and active `management_routes`; disabled or fused plugins advertise empty `management_routes`). |
 | `/plugins/<id>` | DELETE | Delete a plugin. |
+| `/plugin-routes/<id>/<subpath>` | GET, POST, PUT, PATCH, DELETE, HEAD | Atomically invoke a plugin-owned management route (`/v0/management/<subpath>`) using a dedicated prefix isolated from core `/v8/management/*`, `/v0/management/*`, and `<provider>-auth-url`; requires `X-CPA-Plugin-Generation` (per-process monotonic positive integer with random startup offset) and accepts optional `X-CPA-Plugin-SHA256` (64-char hex digest, recommended to verify binary identity across restarts). (`OPTIONS` is handled by global CORS preflight.) |
 | `/plugins/store` | GET | List the plugin store (supports optional `?refresh=true` to bypass cached release checks). |
 | `/plugins/store/<id>/install` | POST | Install or update a plugin. |
 | `/plugins/<id>/quota` | GET, POST, DELETE | Read, fetch, or reset plugin quota. |
+
+## Credential model aliases
+
+`POST /credentials` and `PATCH /credentials/fields` accept `model_aliases` as an
+array of objects or `null`. The canonical field takes precedence over the legacy
+`model-aliases` spelling. For example, `[{"name":"upstream","alias":"public","force-mapping":true}]`
+routes `public` to `upstream`. Use JSON booleans for `fork`, `force-mapping` and
+`openapi`. Invalid types and nested alias patches are rejected before saving
+the credential. Patching the field with `[]` or `null` clears the override.
+Aliases in `models`, plugin defaults and global rules can still apply.
 
 ## OAuth
 
@@ -226,7 +238,19 @@ or POST JSON fields. POST also accepts `redirect_url` containing the complete
 callback URL. If `provider` is omitted, it is inferred from the pending state;
 an explicit provider must match that state. Poll until the status is `ok` or
 `error`; `wait` means the login is still pending. Callback acceptance alone does
-not mean credential exchange and persistence have completed.
+not mean credential exchange and persistence have completed. For `codex`, `claude`,
+`antigravity`, and `devin` logins (as well as targeted re-logins), a completed
+`/oauth/status` response also reports the persisted credential `auth_id` along
+with `saved`, `adopted`, and recovery status fields.
+
+Go hosts can use [`sdk/auth.PrepareOAuthReauthorization`](../sdk/auth/oauth_reauthorization.go)
+to capture a target when starting a session. Keep the target on the server and
+call `target.Apply` with the completed login before saving it. The default
+`OAuthRequireSameAccount` policy requires a verifiable account and a complete
+grant. Standalone CPA explicitly selects `OAuthFileCompatibility` to preserve
+legacy filenames, plugin portals and same-domain Kimi recovery when no stable
+account ID is available. The host owns session authorization, storage and
+runtime adoption. See the [Go example](../sdk/auth/oauth_reauthorization_test.go).
 
 Import uses `POST /v8/management/oauth/import?provider=vertex`. The `provider`
 query parameter is required; Vertex is currently the supported import provider.
@@ -274,19 +298,24 @@ Content-Type: application/json
 ```
 
 The v8 callback also accepts `state`, `code`, and `client_id` directly as POST JSON
-fields or GET query parameters. SIWC requires the **issued** `client_id` from the
-callback; the authorization URL's `dynamic_agent_client` is not a substitute.
-Error callbacks can supply `error` instead of `code` and `client_id`. Conflicting
-parameters are rejected. The target, PKCE verifier, device ID, and redirect URI
-are retained on the server and cannot be changed by a callback. Callback values
-are handed directly to the SIWC session rather than written to legacy callback
-files. Neither callbacks nor status responses return tokens.
+fields or GET query parameters. Initial SIWC binding requires the **issued**
+`client_id` from the callback; the authorization URL's `dynamic_agent_client` is
+not a substitute. When rebinding a credential that already stores an issued
+`siwc.client_id`, the server reuses that registration on the authorization URL
+(without `agent_name_hint`), accepts callbacks that omit `client_id` or return the
+same `client_id`, and rejects callbacks with a different `client_id` without
+exchanging tokens. Error callbacks can supply `error` instead of `code` and
+`client_id`. Conflicting parameters are rejected. The target, PKCE verifier, device
+ID, saved client ID, and redirect URI are retained on the server and cannot be
+changed by a callback. Callback values are handed directly to the SIWC session
+rather than written to legacy callback files. Neither callbacks nor status responses
+return tokens.
 
 Poll `GET /oauth/status?state=<state>` until `ok` or `error`. `wait` means binding
 has not completed, including while tokens are being exchanged. Success means the
 new `siwc` partition and `use_siwc=true` have been saved and published to the auth
 manager. Other credential fields are retained. Rebinding explicitly replaces the
-SIWC partition and reuses a valid existing device ID.
+SIWC partition while reusing a valid existing device ID and issued client ID.
 
 `DELETE /oauth/session?state=<state>` cancels a pending binding. Cancellation that
 wins the commit gate prevents saving a late token response; cancellation after
@@ -322,9 +351,8 @@ For Codex entries, `GET /credentials` includes these non-secret summary fields:
 | `recovery_hint` | optional string | Operator guidance explaining instance-scoped OAuth recovery when `requires_sign_in` is true. |
 | `renewal_event` | optional object | Deduplicated structured event (`renewal_sign_in_required`) for terminal renewal failures. |
 
-The v0 callback and credential-list contracts are unchanged. SIWC activation,
-unbinding, and standalone SIWC credential creation are not separate management
-operations in this release.
+SIWC activation, unbinding, and standalone SIWC credential creation are not
+separate management operations in this release.
 
 ## Session affinity release
 
@@ -360,26 +388,41 @@ Parameter rules and response semantics:
   binding; subsequent requests for released sessions re-select under current
   priorities.
 
-## v0 compatibility
+## Migrating built-in operations
 
-The `/v0/management` endpoints keep their original paths and payloads. In
-particular, `GET /v0/management/config` does not add `server-id` to its JSON.
-Existing contracts include
-provider-specific OAuth login URLs, callbacks, status queries, and cancellation.
-For example, `GET /v0/management/codex-auth-url` and
-`GET /v8/management/oauth/auth-url?provider=codex` start the same login flow.
+Retired built-in `/v0/management` endpoints return `404`. Update the path and
+request body together. A field update takes the JSON value directly. For
+example, send `true` to `PUT /v8/management/config/observability/logs/debug`.
 
-Legacy flat configuration endpoints such as `/debug`, `/request-retry`, and
-`/codex-api-key` exist under `/v0/management` only.
-`/v0/management/api-keys` continues to manage client authentication keys; the v8
-equivalent is `/v8/management/config/access/api-keys`.
+| Operation | Path under `/v8/management` |
+| --- | --- |
+| Manage client API keys | `/config/access/api-keys` |
+| Manage provider keys | `/config/api-keys/<provider>` |
+| Set the retry count | `/config/routing/retry/request-retry` |
+| List or upload credentials | `/credentials` |
+| Start a Codex login | `/oauth/auth-url?provider=codex` |
+| Submit a callback, check status, or cancel a login | `/oauth/callback`, `/oauth/status`, `/oauth/session` |
+| Read logs or pop usage records | `/observability/logs`, `/observability/usage/queue` |
 
-Legacy-only configuration files keep their layout until a successful v8
-configuration write. When both layouts specify a field, the new field takes
-precedence and its legacy equivalent is removed. V0 setters keep legacy-only
-files in their original layout; existing v8 files are saved in the latest v8
-layout. `PUT /v0/management/config.yaml` still replaces the complete file and
-accepts legacy, new, or mixed layouts, normalizing v8 documents on save.
+The generic v0 quota routes `/quota/providers`, `/quota/fetch`, and
+`/quota/reset` have been removed. For plugin quota operations, use
+`/v8/management/plugins/<id>/quota` or the existing plugin paths below.
 
-Plugin OAuth uses the shared v8 login endpoint. Other plugin-defined HTTP
-extensions retain their declared `/v0/management` routes.
+Existing legacy configuration files are still readable. A successful v8
+configuration write migrates the stored document to the current layout.
+
+## Plugin compatibility
+
+The following plugin paths retain their original contracts.
+
+- `/v0/management/plugins` and its plugin-specific configuration, enablement,
+  deletion, and quota operations
+- `/v0/management/plugin-store` and `/v0/management/plugin-store/:id/install`
+- Plugin-defined management routes under `/v0/management/` and browser resources
+  under `/v0/resource/plugins/<pluginID>/`
+
+Plugin login can still start at `/v0/management/<provider>-auth-url` for a
+plugin-provided identifier. The server supplies `/v8/management/oauth/callback`
+as the callback path. Poll `/v8/management/oauth/status` for completion or send
+`DELETE /v8/management/oauth/session` to cancel. Retired built-in method and
+path combinations remain reserved during plugin registration.

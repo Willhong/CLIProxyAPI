@@ -21,11 +21,10 @@ import (
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/config"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/credentialweight"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/registry"
+	sdkAuth "github.com/router-for-me/CLIProxyAPI/v8/sdk/auth"
 	coreauth "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/auth"
 	log "github.com/sirupsen/logrus"
 )
-
-var lastRefreshKeys = []string{"last_refresh", "lastRefresh", "last_refreshed_at", "lastRefreshedAt"}
 
 const defaultAuthFilesPageSize = 50
 
@@ -53,56 +52,7 @@ var (
 )
 
 func extractLastRefreshTimestamp(meta map[string]any) (time.Time, bool) {
-	if len(meta) == 0 {
-		return time.Time{}, false
-	}
-	for _, key := range lastRefreshKeys {
-		if val, ok := meta[key]; ok {
-			if ts, ok1 := parseLastRefreshValue(val); ok1 {
-				return ts, true
-			}
-		}
-	}
-	return time.Time{}, false
-}
-
-func parseLastRefreshValue(v any) (time.Time, bool) {
-	switch val := v.(type) {
-	case string:
-		s := strings.TrimSpace(val)
-		if s == "" {
-			return time.Time{}, false
-		}
-		layouts := []string{time.RFC3339, time.RFC3339Nano, "2006-01-02 15:04:05", "2006-01-02T15:04:05Z07:00"}
-		for _, layout := range layouts {
-			if ts, err := time.Parse(layout, s); err == nil {
-				return ts.UTC(), true
-			}
-		}
-		if unix, err := strconv.ParseInt(s, 10, 64); err == nil && unix > 0 {
-			return time.Unix(unix, 0).UTC(), true
-		}
-	case float64:
-		if val <= 0 {
-			return time.Time{}, false
-		}
-		return time.Unix(int64(val), 0).UTC(), true
-	case int64:
-		if val <= 0 {
-			return time.Time{}, false
-		}
-		return time.Unix(val, 0).UTC(), true
-	case int:
-		if val <= 0 {
-			return time.Time{}, false
-		}
-		return time.Unix(int64(val), 0).UTC(), true
-	case json.Number:
-		if i, err := val.Int64(); err == nil && i > 0 {
-			return time.Unix(i, 0).UTC(), true
-		}
-	}
-	return time.Time{}, false
+	return coreauth.LastRefreshTimestampFromMetadata(meta)
 }
 
 func (h *Handler) ListAuthFiles(c *gin.Context) {
@@ -426,8 +376,8 @@ func (h *Handler) listAuthFilesFromDisk(c *gin.Context, pagination authFilesPagi
 		// Read file to get type field
 		full := filepath.Join(h.cfg.AuthDir, name)
 		if data, errRead := os.ReadFile(full); errRead == nil {
-			var fieldBuf [9]ojson.Result
-			fields := ojson.GetManyBytesNoCopy(fieldBuf[:0], data, "type", "email", "project_id", "priority", coreauth.AttributeWeight, "note", "websockets", "organization_type", "rate_limit_tier")
+			var fieldBuf [13]ojson.Result
+			fields := ojson.GetManyBytesNoCopy(fieldBuf[:0], data, "type", "email", "project_id", "priority", coreauth.AttributeWeight, "note", "websockets", "organization_type", "rate_limit_tier", "last_refresh", "lastRefresh", "last_refreshed_at", "lastRefreshedAt")
 			typeValue := strings.Clone(fields[0].String())
 			emailValue := strings.Clone(fields[1].String())
 			fileData["type"] = typeValue
@@ -478,6 +428,15 @@ func (h *Handler) listAuthFilesFromDisk(c *gin.Context, pagination authFilesPagi
 			}
 			if requestRetry, okRetry := authFileRequestRetryFromJSON(data); okRetry {
 				fileData["request_retry"] = requestRetry
+			}
+			for _, rf := range fields[9:13] {
+				if !rf.Exists() {
+					continue
+				}
+				if ts, okLast := coreauth.LastRefreshTimestampFromMetadata(map[string]any{"last_refresh": rf.Value()}); okLast {
+					fileData["last_refresh"] = ts
+					break
+				}
 			}
 			// Expose optional Claude plan metadata on the maintained v8 surface only.
 			if isV8 && strings.EqualFold(strings.TrimSpace(typeValue), "claude") {
@@ -722,8 +681,7 @@ func (h *Handler) buildAuthFileEntryLocked(auth *coreauth.Auth, quota authFileQu
 		}
 	}
 	// Surface a TOS appeal link for operator action when the credential was
-	// deactivated by an Antigravity TOS_VIOLATION (issue #7515). Only exposed on
-	// the maintained v8 surface; the deprecated v0 shape stays frozen.
+	// deactivated by an Antigravity TOS_VIOLATION (issue #7515).
 	if quota.v8 && auth.Metadata != nil {
 		if appeal, ok := auth.Metadata["tos_appeal_url"].(string); ok && strings.TrimSpace(appeal) != "" {
 			entry["tos_appeal_url"] = strings.TrimSpace(appeal)
@@ -732,7 +690,7 @@ func (h *Handler) buildAuthFileEntryLocked(auth *coreauth.Auth, quota authFileQu
 			entry["tos_appeal_url_text"] = strings.TrimSpace(appealText)
 		}
 	}
-	// Declarative quota_probe is only executed by the v0 quota/fetch route.
+	// SDK consumers can expose declarative probes through FetchCredentialQuota.
 	if !quota.v8 && auth.Metadata != nil {
 		if probe, okProbe := auth.Metadata["quota_probe"]; okProbe && probe != nil {
 			entry["supports_quota"] = true
@@ -749,7 +707,7 @@ func (h *Handler) buildAuthFileEntryLocked(auth *coreauth.Auth, quota authFileQu
 		if accountType != "" {
 			entry["account_type"] = accountType
 		}
-		if account != "" {
+		if account != "" && accountType != "api_key" {
 			entry["account"] = account
 		}
 	}
@@ -760,8 +718,8 @@ func (h *Handler) buildAuthFileEntryLocked(auth *coreauth.Auth, quota authFileQu
 		entry["modtime"] = auth.UpdatedAt
 		entry["updated_at"] = auth.UpdatedAt
 	}
-	if !auth.LastRefreshedAt.IsZero() {
-		entry["last_refresh"] = auth.LastRefreshedAt
+	if lastRefresh := auth.EffectiveLastRefreshedAt(); !lastRefresh.IsZero() {
+		entry["last_refresh"] = lastRefresh
 	}
 	if !nextRetryAfter.IsZero() {
 		entry["next_retry_after"] = nextRetryAfter
@@ -785,54 +743,31 @@ func (h *Handler) buildAuthFileEntryLocked(auth *coreauth.Auth, quota authFileQu
 	if claims := extractCodexIDTokenClaims(auth); claims != nil {
 		entry["id_token"] = claims
 	}
-	// Expose priority from Attributes (set by synthesizer from JSON "priority" field).
-	// Fall back to Metadata for auths registered via UploadAuthFile (no synthesizer).
-	if p := strings.TrimSpace(authAttribute(auth, "priority")); p != "" {
-		if parsed, err := strconv.Atoi(p); err == nil {
-			entry["priority"] = parsed
-		}
-	} else if auth.Metadata != nil {
-		if rawPriority, ok := auth.Metadata["priority"]; ok {
-			switch v := rawPriority.(type) {
-			case float64:
-				entry["priority"] = int(v)
-			case int:
-				entry["priority"] = v
-			case string:
-				if parsed, err := strconv.Atoi(strings.TrimSpace(v)); err == nil {
-					entry["priority"] = parsed
-				}
-			}
-		}
+	fields := sdkAuth.ReadCredentialFields(auth)
+	if fields.Priority != nil {
+		entry["priority"] = *fields.Priority
 	}
-	// Expose note from Attributes (set by synthesizer from JSON "note" field).
-	// Fall back to Metadata for auths registered via UploadAuthFile (no synthesizer).
-	if note := strings.TrimSpace(authAttribute(auth, "note")); note != "" {
-		entry["note"] = note
-	} else if auth.Metadata != nil {
-		if rawNote, ok := auth.Metadata["note"].(string); ok {
-			if trimmed := strings.TrimSpace(rawNote); trimmed != "" {
-				entry["note"] = trimmed
-			}
-		}
+	if fields.Note != "" {
+		entry["note"] = fields.Note
 	}
-	if weight, ok := authWeightValue(auth); ok {
-		entry[coreauth.AttributeWeight] = weight
+	if fields.Weight != nil {
+		entry[coreauth.AttributeWeight] = *fields.Weight
 	}
-	if websockets, ok := authWebsocketsValue(auth); ok {
-		entry["websockets"] = websockets
+	if fields.Websockets != nil {
+		entry["websockets"] = *fields.Websockets
+	}
+	if quota.v8 && fields.HTTPToWebsockets != nil {
+		entry[coreauth.AttributeHTTPToWebsockets] = *fields.HTTPToWebsockets
 	}
 	if requestRetry, ok := auth.RequestRetryOverride(); ok {
 		entry["request_retry"] = requestRetry
 	}
 	if quota.v8 {
-		// OAuth login entry the credential was signed in through; multi-entry plugins store it
-		// next to the provider, and the deprecated v0 route keeps its frozen response shape.
+		// Multi-entry plugins store the login entry alongside the credential provider.
 		if oauthProvider := authOAuthProvider(auth); oauthProvider != "" {
 			entry["oauth_provider"] = oauthProvider
 		}
 		// Optional Claude OAuth plan tier metadata captured from Anthropic's profile response.
-		// Only exposed on the maintained v8 surface; the deprecated v0 shape stays frozen.
 		if orgType, rateLimitTier := authClaudePlanMetadata(auth); orgType != "" || rateLimitTier != "" {
 			if orgType != "" {
 				entry["organization_type"] = orgType
@@ -968,56 +903,6 @@ func modelQuotaObservationPayload(provider string, states map[string]*coreauth.M
 		observations[model] = quotaObservationPayloadForProvider(provider, state.Quota)
 	}
 	return observations
-}
-
-func authWeightValue(auth *coreauth.Auth) (int64, bool) {
-	if auth == nil {
-		return 0, false
-	}
-	if rawWeight := strings.TrimSpace(authAttribute(auth, coreauth.AttributeWeight)); rawWeight != "" {
-		weight, errWeight := credentialweight.ParseString(rawWeight)
-		return weight, errWeight == nil
-	}
-	if auth.Metadata == nil {
-		return 0, false
-	}
-	rawWeight, ok := auth.Metadata[coreauth.AttributeWeight]
-	if !ok || rawWeight == nil {
-		return 0, false
-	}
-	weight, errWeight := credentialweight.ParseValue(rawWeight)
-	return weight, errWeight == nil
-}
-
-func authWebsocketsValue(auth *coreauth.Auth) (bool, bool) {
-	if auth == nil {
-		return false, false
-	}
-	if auth.Attributes != nil {
-		if raw := strings.TrimSpace(auth.Attributes["websockets"]); raw != "" {
-			parsed, errParse := strconv.ParseBool(raw)
-			if errParse == nil {
-				return parsed, true
-			}
-		}
-	}
-	if auth.Metadata == nil {
-		return false, false
-	}
-	raw, ok := auth.Metadata["websockets"]
-	if !ok || raw == nil {
-		return false, false
-	}
-	switch v := raw.(type) {
-	case bool:
-		return v, true
-	case string:
-		parsed, errParse := strconv.ParseBool(strings.TrimSpace(v))
-		if errParse == nil {
-			return parsed, true
-		}
-	}
-	return false, false
 }
 
 func authProjectID(auth *coreauth.Auth) string {

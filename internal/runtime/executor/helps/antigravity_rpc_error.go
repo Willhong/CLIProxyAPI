@@ -359,32 +359,18 @@ func IsAntigravityIncompleteEnvelopeUnexpectedEOF(statusCode int, body []byte) b
 	return strings.Contains(strings.ToLower(string(unwrapped)), "incomplete envelope: unexpected eof")
 }
 
+// IsAntigravityTransientNotFoundError reports whether an upstream error with
+// statusCode 0 or HTTP 404 represents Google Cloud Code / ESF's generic
+// transient NOT_FOUND ("Requested entity was not found.") without typed
+// ErrorInfo or denial details.
+func IsAntigravityTransientNotFoundError(statusCode int, body []byte) bool {
+	return antigravity.IsAntigravityTransientNotFoundError(statusCode, body)
+}
+
 // IsAntigravityHardBillingReason identifies non-retryable billing, credit,
 // spend-cap or tier-quota reasons, not project or access policy denials.
 func IsAntigravityHardBillingReason(reason string) bool {
-	switch strings.ToUpper(strings.TrimSpace(reason)) {
-	case "MONETIZATION_DENIED",
-		"USER_SPEND_CAP_EXCEEDED",
-		"USER_SPEND_CAP_EXHAUSTED",
-		"PREPAID_BALANCE_EXCEEDED",
-		"PREPAID_BALANCE_EXHAUSTED",
-		"PROJECT_SPEND_CAP_EXCEEDED",
-		"PROJECT_SPEND_CAP_EXHAUSTED",
-		"INSUFFICIENT_CREDITS",
-		"INSUFFICIENT_G1_CREDITS_BALANCE",
-		"GEMINI_ENTERPRISE_USER_QUOTA_EXCEEDED",
-		"GEMINI_ENTERPRISE_USER_QUOTA_EXHAUSTED",
-		"CREDITS_EXHAUSTED",
-		"FREE_TIER_LIMIT_EXCEEDED",
-		"FREE_TIER_LIMIT_EXHAUSTED",
-		"BILLING_ACCOUNT_SPEND_CAP_EXCEEDED",
-		"BILLING_ACCOUNT_SPEND_CAP_EXHAUSTED",
-		"BILLING_ACCOUNT_SPEND_LIMIT_EXCEEDED",
-		"BILLING_ACCOUNT_SPEND_LIMIT_EXHAUSTED":
-		return true
-	default:
-		return false
-	}
+	return antigravity.IsAntigravityHardBillingReason(reason)
 }
 
 // HasAntigravityHardBillingReason checks all supported Google RPC error envelopes.

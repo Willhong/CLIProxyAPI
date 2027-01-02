@@ -127,11 +127,14 @@ func TestClaudeExecutor_CloakedSDKCLIFirstPartySignals_Issue8693(t *testing.T) {
 			if got := extractBillingTagValueFor8693(billing, "cc_turn_origin"); got != "sdk" {
 				t.Errorf("cc_turn_origin = %q, want sdk (billing=%q)", got, billing)
 			}
-			if got := extractBillingTagValueFor8693(billing, "cc_prompt_index"); got != "0" {
-				t.Errorf("cc_prompt_index = %q, want 0 (billing=%q)", got, billing)
+			if got := extractBillingTagValueFor8693(billing, "cc_prompt_index"); got != "1" {
+				t.Errorf("cc_prompt_index = %q, want 1 (billing=%q)", got, billing)
 			}
 			if got := extractBillingTagValueFor8693(billing, "cc_turn_index"); got != "1" {
 				t.Errorf("cc_turn_index = %q, want 1 (billing=%q)", got, billing)
+			}
+			if got := extractBillingTagValueFor8693(billing, "cc_exact_input"); got != "true" {
+				t.Errorf("cc_exact_input = %q, want true (billing=%q)", got, billing)
 			}
 			if !ojson.GetBytes(seenBody, "diagnostics").IsObject() {
 				t.Errorf("diagnostics missing from cloaked body: %s", seenBody)
@@ -229,7 +232,7 @@ func TestClaudeExecutor_PassthroughRestoresFirstPartySignalsAndContinuity_Issue8
 			auth.ID = "oauth-8693-pt-" + uuid.NewString()
 			auth.Attributes["base_url"] = "https://api.anthropic.com"
 
-			// Slim request shape produced by real Claude Code 2.1.321 when
+			// Slim request shape produced by real Claude Code 2.1.351 when
 			// ANTHROPIC_BASE_URL points to a proxy instead of api.anthropic.com:
 			// - omits X-Claude-Code-Request-Class / -Prompt-Id / -Sandy-Plover
 			// - omits the 5 first-party betas
@@ -240,7 +243,7 @@ func TestClaudeExecutor_PassthroughRestoresFirstPartySignalsAndContinuity_Issue8
 				slimBetas = "claude-code-20250219,interleaved-thinking-2025-05-14,redact-thinking-2026-02-12,context-management-2025-06-27,per-turn-control-2026-07-01,mid-conversation-tool-changes-2026-07-01,thinking-token-count-2026-05-13,effort-2025-11-24"
 			}
 			incoming := http.Header{
-				"User-Agent":     {"claude-cli/2.1.321 (external, " + tc.entrypoint + ")"},
+				"User-Agent":     {"claude-cli/2.1.351 (external, " + tc.entrypoint + ")"},
 				"X-App":          {"cli"},
 				"Anthropic-Beta": {slimBetas},
 				"Anthropic-Dangerous-Direct-Browser-Access": {"true"},
@@ -250,7 +253,7 @@ func TestClaudeExecutor_PassthroughRestoresFirstPartySignalsAndContinuity_Issue8
 				"X-Stainless-Os":                            {"MacOS"},
 				"X-Stainless-Arch":                          {"arm64"},
 			}
-			fp := computeFingerprint("first prompt", "2.1.321")
+			fp := computeFingerprint("first prompt", "2.1.351")
 			userID := `{"device_id":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","account_uuid":"11111111-2222-4333-8444-555555555555","session_id":"` + sessionID + `"}`
 			// For interactive CLI passthrough, mirror the real 3-block system layout
 			// reported in the #8693 follow-up comment (billing; cached identity;
@@ -260,7 +263,7 @@ func TestClaudeExecutor_PassthroughRestoresFirstPartySignalsAndContinuity_Issue8
 			// completing all deterministic first-party signals.
 			const mergedInteractivePrompt = "You are an interactive agent helping with software engineering tasks."
 			buildPayload := func(messagesJSON string) []byte {
-				billing := "x-anthropic-billing-header: cc_version=2.1.321." + fp + "; cc_entrypoint=" + tc.entrypoint + ";"
+				billing := "x-anthropic-billing-header: cc_version=2.1.351." + fp + "; cc_entrypoint=" + tc.entrypoint + ";"
 				systemJSON := `[{"type":"text","text":"` + billing + `"},{"type":"text","text":"` + tc.identity + `","cache_control":{"type":"ephemeral"}}]`
 				if tc.entrypoint == config.ClaudeCloakEntrypointCLI {
 					systemJSON = `[{"type":"text","text":"` + billing + `"},{"type":"text","text":"` + tc.identity + `","cache_control":{"type":"ephemeral"}},{"type":"text","text":"` + mergedInteractivePrompt + `","cache_control":{"type":"ephemeral"}}]`
@@ -320,11 +323,14 @@ func TestClaudeExecutor_PassthroughRestoresFirstPartySignalsAndContinuity_Issue8
 			if got := extractBillingTagValueFor8693(b1, "cc_turn_origin"); got != tc.wantTurnOrigin {
 				t.Errorf("turn 1 cc_turn_origin = %q, want %q (billing=%q)", got, tc.wantTurnOrigin, b1)
 			}
-			if got := extractBillingTagValueFor8693(b1, "cc_prompt_index"); got != "0" {
-				t.Errorf("turn 1 cc_prompt_index = %q, want 0 (billing=%q)", got, b1)
+			if got := extractBillingTagValueFor8693(b1, "cc_prompt_index"); got != "1" {
+				t.Errorf("turn 1 cc_prompt_index = %q, want 1 (billing=%q)", got, b1)
 			}
 			if got := extractBillingTagValueFor8693(b1, "cc_turn_index"); got != "1" {
 				t.Errorf("turn 1 cc_turn_index = %q, want 1 (billing=%q)", got, b1)
+			}
+			if got := extractBillingTagValueFor8693(b1, "cc_exact_input"); got != "true" {
+				t.Errorf("turn 1 cc_exact_input = %q, want true (billing=%q)", got, b1)
 			}
 			if got := ojson.GetBytes(capturedBodies[0], "diagnostics.previous_message_id"); !got.Exists() || got.Type != ojson.Null {
 				t.Errorf("turn 1 diagnostics.previous_message_id = %q (exists=%v), want null", got.Raw, got.Exists())
@@ -364,16 +370,19 @@ func TestClaudeExecutor_PassthroughRestoresFirstPartySignalsAndContinuity_Issue8
 			}
 			assertBetaSubsequenceOrder(t, helps.HeaderValueCaseInsensitive(capturedHeaders[0], "Anthropic-Beta"), wantBetas)
 
-			// Turn 1.1 tool continuation: same cc_prompt_id, prompt_index=0, turn_index=2, diagnostics chains msg_8693_pt_1
+			// Turn 1.1 tool continuation: same cc_prompt_id, prompt_index=1, turn_index=1, diagnostics chains msg_8693_pt_1
 			b1Tool := ojson.GetBytes(capturedBodies[1], "system.0.text").String()
 			if got := extractBillingTagValueFor8693(b1Tool, "cc_prompt_id"); got != p1 {
 				t.Errorf("tool continuation cc_prompt_id = %q, want reused %q (billing=%q)", got, p1, b1Tool)
 			}
-			if got := extractBillingTagValueFor8693(b1Tool, "cc_prompt_index"); got != "0" {
-				t.Errorf("tool continuation cc_prompt_index = %q, want 0 (billing=%q)", got, b1Tool)
+			if got := extractBillingTagValueFor8693(b1Tool, "cc_prompt_index"); got != "1" {
+				t.Errorf("tool continuation cc_prompt_index = %q, want 1 (billing=%q)", got, b1Tool)
 			}
-			if got := extractBillingTagValueFor8693(b1Tool, "cc_turn_index"); got != "2" {
-				t.Errorf("tool continuation cc_turn_index = %q, want 2 (billing=%q)", got, b1Tool)
+			if got := extractBillingTagValueFor8693(b1Tool, "cc_turn_index"); got != "1" {
+				t.Errorf("tool continuation cc_turn_index = %q, want 1 (billing=%q)", got, b1Tool)
+			}
+			if got := extractBillingTagValueFor8693(b1Tool, "cc_exact_input"); got != "true" {
+				t.Errorf("tool continuation cc_exact_input = %q, want true (billing=%q)", got, b1Tool)
 			}
 			if got := ojson.GetBytes(capturedBodies[1], "diagnostics.previous_message_id").String(); got != "msg_8693_pt_1" {
 				t.Errorf("tool continuation diagnostics.previous_message_id = %q, want msg_8693_pt_1", got)
@@ -382,17 +391,20 @@ func TestClaudeExecutor_PassthroughRestoresFirstPartySignalsAndContinuity_Issue8
 				t.Errorf("tool continuation X-Claude-Code-Prompt-Id = %q, want %q", got, p1)
 			}
 
-			// Turn 2 new user prompt: fresh cc_prompt_id, prompt_index=1, turn_index=1, diagnostics chains msg_8693_pt_2
+			// Turn 2 new user prompt: fresh cc_prompt_id, prompt_index=2, turn_index=2, diagnostics chains msg_8693_pt_2
 			b2 := ojson.GetBytes(capturedBodies[2], "system.0.text").String()
 			p2 := extractBillingTagValueFor8693(b2, "cc_prompt_id")
 			if !helps.IsValidClaudePromptID(p2) || p2 == p1 {
 				t.Fatalf("turn 2 cc_prompt_id = %q, want fresh UUID distinct from %q (billing=%q)", p2, p1, b2)
 			}
-			if got := extractBillingTagValueFor8693(b2, "cc_prompt_index"); got != "1" {
-				t.Errorf("turn 2 cc_prompt_index = %q, want 1 (billing=%q)", got, b2)
+			if got := extractBillingTagValueFor8693(b2, "cc_prompt_index"); got != "2" {
+				t.Errorf("turn 2 cc_prompt_index = %q, want 2 (billing=%q)", got, b2)
 			}
-			if got := extractBillingTagValueFor8693(b2, "cc_turn_index"); got != "1" {
-				t.Errorf("turn 2 cc_turn_index = %q, want 1 (billing=%q)", got, b2)
+			if got := extractBillingTagValueFor8693(b2, "cc_turn_index"); got != "2" {
+				t.Errorf("turn 2 cc_turn_index = %q, want 2 (billing=%q)", got, b2)
+			}
+			if got := extractBillingTagValueFor8693(b2, "cc_exact_input"); got != "true" {
+				t.Errorf("turn 2 cc_exact_input = %q, want true (billing=%q)", got, b2)
 			}
 			if got := ojson.GetBytes(capturedBodies[2], "diagnostics.previous_message_id").String(); got != "msg_8693_pt_2" {
 				t.Errorf("turn 2 diagnostics.previous_message_id = %q, want msg_8693_pt_2", got)
@@ -427,11 +439,11 @@ func TestClaudeExecutor_FirstPartySignalBoundaries_Issue8693(t *testing.T) {
 		auth.ID = "oauth-8693-nodiag-" + uuid.NewString()
 		auth.Attributes["base_url"] = "https://api.anthropic.com"
 
-		fp := computeFingerprint("hello", "2.1.321")
+		fp := computeFingerprint("hello", "2.1.351")
 		userID := `{"device_id":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","account_uuid":"11111111-2222-4333-8444-555555555555","session_id":"` + sessionID + `"}`
-		payload := []byte(`{"model":"claude-opus-5-5","max_tokens":64,"system":[{"type":"text","text":"x-anthropic-billing-header: cc_version=2.1.321.` + fp + `; cc_entrypoint=cli;"},{"type":"text","text":"` + claudeCodeCLIIdentity + `","cache_control":{"type":"ephemeral"}}],"messages":[{"role":"user","content":"hello"}],"metadata":{"user_id":"` + strings.ReplaceAll(userID, `"`, `\"`) + `"}}`)
+		payload := []byte(`{"model":"claude-opus-5-5","max_tokens":64,"system":[{"type":"text","text":"x-anthropic-billing-header: cc_version=2.1.351.` + fp + `; cc_entrypoint=cli;"},{"type":"text","text":"` + claudeCodeCLIIdentity + `","cache_control":{"type":"ephemeral"}}],"messages":[{"role":"user","content":"hello"}],"metadata":{"user_id":"` + strings.ReplaceAll(userID, `"`, `\"`) + `"}}`)
 		incoming := http.Header{
-			"User-Agent":     {"claude-cli/2.1.321 (external, cli)"},
+			"User-Agent":     {"claude-cli/2.1.351 (external, cli)"},
 			"X-App":          {"cli"},
 			"Anthropic-Beta": {"claude-code-20250219,interleaved-thinking-2025-05-14,context-management-2025-06-27,per-turn-control-2026-07-01,mid-conversation-tool-changes-2026-07-01,thinking-token-count-2026-05-13,effort-2025-11-24"},
 			"Anthropic-Dangerous-Direct-Browser-Access": {"true"},
@@ -491,13 +503,13 @@ func TestClaudeExecutor_FirstPartySignalBoundaries_Issue8693(t *testing.T) {
 		auth.ID = "oauth-8693-barrier-" + uuid.NewString()
 		auth.Attributes["base_url"] = "https://api.anthropic.com"
 
-		fp := computeFingerprint("hello", "2.1.321")
+		fp := computeFingerprint("hello", "2.1.351")
 		userID := `{"device_id":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","account_uuid":"11111111-2222-4333-8444-555555555555","session_id":"` + sessionID + `"}`
 		buildTurn := func(messagesJSON string) []byte {
-			return []byte(`{"model":"claude-opus-5-5","max_tokens":64,"system":[{"type":"text","text":"x-anthropic-billing-header: cc_version=2.1.321.` + fp + `; cc_entrypoint=cli;"},{"type":"text","text":"` + claudeCodeCLIIdentity + `","cache_control":{"type":"ephemeral"}}],"messages":` + messagesJSON + `,"metadata":{"user_id":"` + strings.ReplaceAll(userID, `"`, `\"`) + `"}}`)
+			return []byte(`{"model":"claude-opus-5-5","max_tokens":64,"system":[{"type":"text","text":"x-anthropic-billing-header: cc_version=2.1.351.` + fp + `; cc_entrypoint=cli;"},{"type":"text","text":"` + claudeCodeCLIIdentity + `","cache_control":{"type":"ephemeral"}}],"messages":` + messagesJSON + `,"metadata":{"user_id":"` + strings.ReplaceAll(userID, `"`, `\"`) + `"}}`)
 		}
 		incoming := http.Header{
-			"User-Agent":     {"claude-cli/2.1.321 (external, cli)"},
+			"User-Agent":     {"claude-cli/2.1.351 (external, cli)"},
 			"X-App":          {"cli"},
 			"Anthropic-Beta": {"claude-code-20250219,interleaved-thinking-2025-05-14,context-management-2025-06-27"},
 			"Anthropic-Dangerous-Direct-Browser-Access": {"true"},
@@ -541,20 +553,22 @@ func TestClaudeExecutor_FirstPartySignalBoundaries_Issue8693(t *testing.T) {
 		b2 := ojson.GetBytes(seenBodies[1], "system.0.text").String()
 		b3 := ojson.GetBytes(seenBodies[2], "system.0.text").String()
 		p1 := extractBillingTagValueFor8693(b1, "cc_prompt_id")
-		if !helps.IsValidClaudePromptID(p1) || extractBillingTagValueFor8693(b1, "cc_prompt_index") != "0" || extractBillingTagValueFor8693(b1, "cc_turn_index") != "1" {
-			t.Fatalf("turn 1 billing = %q, want valid prompt_id + 0/1", b1)
+		if !helps.IsValidClaudePromptID(p1) || extractBillingTagValueFor8693(b1, "cc_prompt_index") != "1" || extractBillingTagValueFor8693(b1, "cc_turn_index") != "1" || extractBillingTagValueFor8693(b1, "cc_exact_input") != "true" {
+			t.Fatalf("turn 1 billing = %q, want valid prompt_id + 1/1 + cc_exact_input=true", b1)
 		}
 		if extractBillingTagValueFor8693(b2, "cc_prompt_id") != p1 ||
-			extractBillingTagValueFor8693(b2, "cc_prompt_index") != "0" ||
-			extractBillingTagValueFor8693(b2, "cc_turn_index") != "2" ||
+			extractBillingTagValueFor8693(b2, "cc_prompt_index") != "1" ||
+			extractBillingTagValueFor8693(b2, "cc_turn_index") != "1" ||
+			extractBillingTagValueFor8693(b2, "cc_exact_input") != "true" ||
 			extractBillingTagValueFor8693(b2, "cc_prev_req") != "req_barrier_1" {
-			t.Fatalf("turn 2 tool continuation billing = %q, want prompt_id=%q 0/2 prev_req=req_barrier_1", b2, p1)
+			t.Fatalf("turn 2 tool continuation billing = %q, want prompt_id=%q 1/1 cc_exact_input=true prev_req=req_barrier_1", b2, p1)
 		}
 		p3 := extractBillingTagValueFor8693(b3, "cc_prompt_id")
 		if !helps.IsValidClaudePromptID(p3) || p3 == p1 ||
-			extractBillingTagValueFor8693(b3, "cc_prompt_index") != "1" ||
-			extractBillingTagValueFor8693(b3, "cc_turn_index") != "1" {
-			t.Fatalf("turn 3 next user prompt billing = %q, want fresh prompt_id (!=%q) and 1/1 even without request-id header", b3, p1)
+			extractBillingTagValueFor8693(b3, "cc_prompt_index") != "2" ||
+			extractBillingTagValueFor8693(b3, "cc_turn_index") != "2" ||
+			extractBillingTagValueFor8693(b3, "cc_exact_input") != "true" {
+			t.Fatalf("turn 3 next user prompt billing = %q, want fresh prompt_id (!=%q) and 2/2 + cc_exact_input=true even without request-id header", b3, p1)
 		}
 	})
 
@@ -591,18 +605,18 @@ func TestClaudeExecutor_FirstPartySignalBoundaries_Issue8693(t *testing.T) {
 			}
 		}
 		billing := ojson.GetBytes(seenBody, "system.0.text").String()
-		if strings.Contains(billing, "cc_prompt_index=") || strings.Contains(billing, "cc_turn_index=") {
-			t.Errorf("custom gateway cloaked billing should not include turn counters: %q", billing)
+		if strings.Contains(billing, "cc_prompt_index=") || strings.Contains(billing, "cc_turn_index=") || strings.Contains(billing, "cc_exact_input=") {
+			t.Errorf("custom gateway cloaked billing should not include turn counters or cc_exact_input: %q", billing)
 		}
 
 		// 2) Confirmed Claude Code passthrough to custom gateway must not merge
 		// first-party-only betas, inject diagnostics, or add turn headers/counters.
 		sessionID := uuid.NewString()
-		fp := computeFingerprint("hello gw", "2.1.321")
+		fp := computeFingerprint("hello gw", "2.1.351")
 		userID := `{"device_id":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","account_uuid":"11111111-2222-4333-8444-555555555555","session_id":"` + sessionID + `"}`
-		ptPayload := []byte(`{"model":"claude-opus-5-5","max_tokens":64,"system":[{"type":"text","text":"x-anthropic-billing-header: cc_version=2.1.321.` + fp + `; cc_entrypoint=cli;"},{"type":"text","text":"` + claudeCodeCLIIdentity + `","cache_control":{"type":"ephemeral"}}],"messages":[{"role":"user","content":"hello gw"}],"metadata":{"user_id":"` + strings.ReplaceAll(userID, `"`, `\"`) + `"}}`)
+		ptPayload := []byte(`{"model":"claude-opus-5-5","max_tokens":64,"system":[{"type":"text","text":"x-anthropic-billing-header: cc_version=2.1.351.` + fp + `; cc_entrypoint=cli;"},{"type":"text","text":"` + claudeCodeCLIIdentity + `","cache_control":{"type":"ephemeral"}}],"messages":[{"role":"user","content":"hello gw"}],"metadata":{"user_id":"` + strings.ReplaceAll(userID, `"`, `\"`) + `"}}`)
 		ptHeaders := http.Header{
-			"User-Agent":     {"claude-cli/2.1.321 (external, cli)"},
+			"User-Agent":     {"claude-cli/2.1.351 (external, cli)"},
 			"X-App":          {"cli"},
 			"Anthropic-Beta": {"claude-code-20250219,interleaved-thinking-2025-05-14,context-management-2025-06-27"},
 			"Anthropic-Dangerous-Direct-Browser-Access": {"true"},
@@ -633,8 +647,8 @@ func TestClaudeExecutor_FirstPartySignalBoundaries_Issue8693(t *testing.T) {
 			t.Errorf("custom gateway passthrough unexpectedly injected diagnostics: %s", seenBody)
 		}
 		ptBilling := ojson.GetBytes(seenBody, "system.0.text").String()
-		if strings.Contains(ptBilling, "cc_prompt_index=") || strings.Contains(ptBilling, "cc_turn_index=") {
-			t.Errorf("custom gateway passthrough billing should not include turn counters: %q", ptBilling)
+		if strings.Contains(ptBilling, "cc_prompt_index=") || strings.Contains(ptBilling, "cc_turn_index=") || strings.Contains(ptBilling, "cc_exact_input=") {
+			t.Errorf("custom gateway passthrough billing should not include turn counters or cc_exact_input: %q", ptBilling)
 		}
 	})
 
@@ -661,11 +675,11 @@ func TestClaudeExecutor_FirstPartySignalBoundaries_Issue8693(t *testing.T) {
 		auth.ID = "oauth-8693-thread-" + uuid.NewString()
 		auth.Attributes["base_url"] = "https://api.anthropic.com"
 
-		fp := computeFingerprint("hello thread", "2.1.321")
+		fp := computeFingerprint("hello thread", "2.1.351")
 		userID := `{"device_id":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","account_uuid":"11111111-2222-4333-8444-555555555555","session_id":"` + sessionID + `"}`
-		payload := []byte(`{"model":"claude-opus-5-5","max_tokens":64,"thread":{"type":"create"},"system":[{"type":"text","text":"x-anthropic-billing-header: cc_version=2.1.321.` + fp + `; cc_entrypoint=cli;"},{"type":"text","text":"` + claudeCodeCLIIdentity + `","cache_control":{"type":"ephemeral"}}],"messages":[{"role":"user","content":"hello thread"}],"metadata":{"user_id":"` + strings.ReplaceAll(userID, `"`, `\"`) + `"}}`)
+		payload := []byte(`{"model":"claude-opus-5-5","max_tokens":64,"thread":{"type":"create"},"system":[{"type":"text","text":"x-anthropic-billing-header: cc_version=2.1.351.` + fp + `; cc_entrypoint=cli;"},{"type":"text","text":"` + claudeCodeCLIIdentity + `","cache_control":{"type":"ephemeral"}}],"messages":[{"role":"user","content":"hello thread"}],"metadata":{"user_id":"` + strings.ReplaceAll(userID, `"`, `\"`) + `"}}`)
 		incoming := http.Header{
-			"User-Agent":     {"claude-cli/2.1.321 (external, cli)"},
+			"User-Agent":     {"claude-cli/2.1.351 (external, cli)"},
 			"X-App":          {"cli"},
 			"Anthropic-Beta": {"claude-code-20250219,interleaved-thinking-2025-05-14,redact-thinking-2026-02-12,context-management-2025-06-27,per-turn-control-2026-07-01,mid-conversation-tool-changes-2026-07-01,thinking-token-count-2026-05-13,effort-2025-11-24,message-threads-2026-08-12,custom-thread-cap-2026-09-01"},
 			"Anthropic-Dangerous-Direct-Browser-Access": {"true"},
@@ -706,7 +720,7 @@ func TestClaudeExecutor_FirstPartySignalBoundaries_Issue8693(t *testing.T) {
 		// keeps thinking.type=disabled (using claude-sonnet-4-6, which allows
 		// disabling thinking) preserves caller-declared effort/thinking-display-updates
 		// capabilities ahead of extended-cache-ttl, cache-diagnosis, and message-threads.
-		disabledPayload := []byte(`{"model":"claude-sonnet-4-6","max_tokens":64,"thread":{"type":"create"},"thinking":{"type":"disabled"},"system":[{"type":"text","text":"x-anthropic-billing-header: cc_version=2.1.321.` + fp + `; cc_entrypoint=cli;"},{"type":"text","text":"` + claudeCodeCLIIdentity + `","cache_control":{"type":"ephemeral"}}],"messages":[{"role":"user","content":"hello thread"}],"metadata":{"user_id":"` + strings.ReplaceAll(userID, `"`, `\"`) + `"}}`)
+		disabledPayload := []byte(`{"model":"claude-sonnet-4-6","max_tokens":64,"thread":{"type":"create"},"thinking":{"type":"disabled"},"system":[{"type":"text","text":"x-anthropic-billing-header: cc_version=2.1.351.` + fp + `; cc_entrypoint=cli;"},{"type":"text","text":"` + claudeCodeCLIIdentity + `","cache_control":{"type":"ephemeral"}}],"messages":[{"role":"user","content":"hello thread"}],"metadata":{"user_id":"` + strings.ReplaceAll(userID, `"`, `\"`) + `"}}`)
 		disabledIncoming := incoming.Clone()
 		disabledIncoming.Set("Anthropic-Beta", "claude-code-20250219,interleaved-thinking-2025-05-14,context-management-2025-06-27,thinking-token-count-2026-05-13,effort-2025-11-24,thinking-display-updates-2026-08-18,message-threads-2026-08-12,custom-thread-cap-2026-09-01")
 		if _, errExec := NewClaudeExecutor(&config.Config{}).Execute(ctx, auth, cliproxyexecutor.Request{Model: "claude-sonnet-4-6", Payload: disabledPayload}, cliproxyexecutor.Options{
@@ -739,7 +753,7 @@ func TestClaudeExecutor_FirstPartySignalBoundaries_Issue8693(t *testing.T) {
 		// Repeat with effort and thinking-display-updates declared in the JSON
 		// body's "betas" array instead of the Anthropic-Beta header; relative
 		// first-party ordering must remain identical.
-		bodyDeclaredPayload := []byte(`{"model":"claude-sonnet-4-6","max_tokens":64,"thread":{"type":"create"},"thinking":{"type":"disabled"},"betas":["effort-2025-11-24","thinking-display-updates-2026-08-18"],"system":[{"type":"text","text":"x-anthropic-billing-header: cc_version=2.1.321.` + fp + `; cc_entrypoint=cli;"},{"type":"text","text":"` + claudeCodeCLIIdentity + `","cache_control":{"type":"ephemeral"}}],"messages":[{"role":"user","content":"hello thread"}],"metadata":{"user_id":"` + strings.ReplaceAll(userID, `"`, `\"`) + `"}}`)
+		bodyDeclaredPayload := []byte(`{"model":"claude-sonnet-4-6","max_tokens":64,"thread":{"type":"create"},"thinking":{"type":"disabled"},"betas":["effort-2025-11-24","thinking-display-updates-2026-08-18"],"system":[{"type":"text","text":"x-anthropic-billing-header: cc_version=2.1.351.` + fp + `; cc_entrypoint=cli;"},{"type":"text","text":"` + claudeCodeCLIIdentity + `","cache_control":{"type":"ephemeral"}}],"messages":[{"role":"user","content":"hello thread"}],"metadata":{"user_id":"` + strings.ReplaceAll(userID, `"`, `\"`) + `"}}`)
 		bodyDeclaredIncoming := incoming.Clone()
 		bodyDeclaredIncoming.Set("Anthropic-Beta", "claude-code-20250219,interleaved-thinking-2025-05-14,context-management-2025-06-27,thinking-token-count-2026-05-13,message-threads-2026-08-12,custom-thread-cap-2026-09-01")
 		if _, errExec := NewClaudeExecutor(&config.Config{}).Execute(ctx, auth, cliproxyexecutor.Request{Model: "claude-sonnet-4-6", Payload: bodyDeclaredPayload}, cliproxyexecutor.Options{

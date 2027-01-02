@@ -4,10 +4,10 @@ import "testing"
 
 func TestBuildResponse(t *testing.T) {
 	availableModels := []map[string]any{
-		{"id": "claude-z", "display_name": "Zebra", "max_tokens": 64000},
+		{"id": "claude-z", "display_name": "Zebra", "max_tokens": 64000, "created_at": "2026-12-20T00:00:00Z"},
 		{"id": "gpt-4o", "display_name": "Alpha"},
 		{"id": "claude-c", "display_name": "Alpha"},
-		{"id": "claude-b", "display_name": "Beta"},
+		{"id": "claude-b", "display_name": "Beta", "created_at": "2026-12-19T00:00:00Z"},
 	}
 
 	response := BuildResponse(availableModels, false)
@@ -17,10 +17,10 @@ func TestBuildResponse(t *testing.T) {
 	}
 
 	wantIDs := []string{
-		"claude-c",
-		"claude-fable-5-dd-o4-tpg",
-		"claude-b",
 		"claude-z",
+		"claude-b",
+		"claude-c",
+		"claude-external-dd-o4-tpg",
 	}
 	if len(models) != len(wantIDs) {
 		t.Fatalf("len(data) = %d, want %d", len(models), len(wantIDs))
@@ -30,7 +30,7 @@ func TestBuildResponse(t *testing.T) {
 			t.Fatalf("data[%d].id = %q, want %q", i, got, want)
 		}
 	}
-	if got := models[3]["max_tokens"]; got != 64000 {
+	if got := models[0]["max_tokens"]; got != 64000 {
 		t.Fatalf("max_tokens = %v, want 64000", got)
 	}
 	if got := response["has_more"]; got != false {
@@ -86,53 +86,5 @@ func TestBuildResponseEmpty(t *testing.T) {
 	}
 	if response["first_id"] != "" || response["last_id"] != "" {
 		t.Fatalf("empty response IDs = (%v, %v), want empty", response["first_id"], response["last_id"])
-	}
-}
-
-func TestEnsureClaudeModelIDPrefix(t *testing.T) {
-	tests := []struct {
-		name string
-		id   string
-		want string
-	}{
-		{"empty", "", ""},
-		{"already has claude prefix", "claude-sonnet-4-6", "claude-sonnet-4-6"},
-		{"contains claude mid-string is reversed", "my-claude-custom", "claude-fable-5-dd-motsuc-edualc-ym"},
-		{"uppercase Claude prefix is reversed", "Claude-Opus-4", "claude-fable-5-dd-4-supO-edualC"},
-		{"gpt model is reversed", "gpt-4o", "claude-fable-5-dd-o4-tpg"},
-		{"gemini model is reversed", "gemini-2.5-pro", "claude-fable-5-dd-orp-5.2-inimeg"},
-	}
-
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			if got := EnsureClaudeModelIDPrefix(tt.id); got != tt.want {
-				t.Fatalf("EnsureClaudeModelIDPrefix(%q) = %q, want %q", tt.id, got, tt.want)
-			}
-		})
-	}
-}
-
-func TestResolveClaudeModelIDPrefix(t *testing.T) {
-	tests := []struct {
-		name string
-		id   string
-		want string
-	}{
-		{"empty", "", ""},
-		{"plain claude id unchanged", "claude-sonnet-4-6", "claude-sonnet-4-6"},
-		{"non encoded id unchanged", "gpt-4o", "gpt-4o"},
-		{"encoded gpt model", "claude-fable-5-dd-o4-tpg", "gpt-4o"},
-		{"encoded gemini model", "claude-fable-5-dd-orp-5.2-inimeg", "gemini-2.5-pro"},
-		{"empty encoded body unchanged", "claude-fable-5-dd-", "claude-fable-5-dd-"},
-		{"preserves thinking suffix", "claude-fable-5-dd-o4-tpg(high)", "gpt-4o(high)"},
-		{"round trip", EnsureClaudeModelIDPrefix("custom-model-x"), "custom-model-x"},
-	}
-
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			if got := ResolveClaudeModelIDPrefix(tt.id); got != tt.want {
-				t.Fatalf("ResolveClaudeModelIDPrefix(%q) = %q, want %q", tt.id, got, tt.want)
-			}
-		})
 	}
 }

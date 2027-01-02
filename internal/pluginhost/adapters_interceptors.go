@@ -225,7 +225,7 @@ func (h *Host) interceptRequest(ctx context.Context, req pluginapi.RequestInterc
 				}
 				current.StatusCode = resp.StatusCode
 				current.ResponseHeaders = cloneHeader(resp.ResponseHeaders)
-				current.ResponseBody = bytes.Clone(resp.ResponseBody)
+				current.ResponseBody = adapterBody(resp.ResponseBody, interceptor)
 				break
 			}
 		}
@@ -289,7 +289,7 @@ func (h *Host) ObserveWebSocketResponseEventExcept(ctx context.Context, event pl
 			continue
 		}
 		next := event
-		next.Payload = bytes.Clone(event.Payload)
+		next.Payload = adapterBody(event.Payload, observer)
 		next.Metadata = cloneInterceptorMetadata(event.Metadata)
 		h.callWebSocketResponseObserver(ctx, record, observer, next)
 	}
@@ -579,11 +579,19 @@ func streamChunkOmitsRequestBodies(schemaVersion uint32) bool {
 // interceptor still requires HistoryChunks on payload chunks
 // (schema_version < SchemaVersionStreamChunkOmitHistory).
 func (h *Host) StreamChunkPayloadIncludesHistory() bool {
+	return h.StreamChunkPayloadIncludesHistoryExcept("")
+}
+
+// StreamChunkPayloadIncludesHistoryExcept reports whether any active stream chunk
+// interceptor other than skipPluginID still requires HistoryChunks on payload chunks
+// (schema_version < SchemaVersionStreamChunkOmitHistory).
+func (h *Host) StreamChunkPayloadIncludesHistoryExcept(skipPluginID string) bool {
 	if h == nil {
 		return false
 	}
+	skipPluginID = strings.TrimSpace(skipPluginID)
 	for _, record := range h.activeRecords() {
-		if h.isPluginFused(record.id) || record.plugin.Capabilities.StreamChunkInterceptor == nil {
+		if h.isPluginFused(record.id) || record.id == skipPluginID || record.plugin.Capabilities.StreamChunkInterceptor == nil {
 			continue
 		}
 		if !streamChunkOmitsHistory(record.plugin.SchemaVersion) {

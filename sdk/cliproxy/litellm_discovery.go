@@ -15,21 +15,25 @@ import (
 	log "github.com/sirupsen/logrus"
 )
 
-func isLiteLLMDiscoveryAuth(cfg *config.Config, a *coreauth.Auth) bool {
+func liteLLMDiscoveryGroup(cfg *config.Config, a *coreauth.Auth) *config.OpenAICompatibility {
 	if cfg == nil || cfg.Home.Enabled || a == nil || a.Disabled || a.Status == coreauth.StatusDisabled || a.Attributes["litellm_discovery"] != "true" {
-		return false
+		return nil
 	}
-	group := configEntryForAuthIndex(a, cfg.OpenAICompatibility)
-	if group == nil || !group.LiteLLMDiscovery || group.Disabled || len(group.Models) != 0 || group.Prefix == "" || group.Prefix != a.Prefix || group.Name != a.Attributes["compat_name"] {
-		return false
+	name := a.Attributes["compat_name"]
+	key := strings.TrimSpace(a.Attributes[coreauth.AttributeAPIKey])
+	if key == "" || strings.TrimSpace(a.Attributes["base_url"]) == "" {
+		return nil
 	}
-	key, base := authAPIKeyCredentials(a)
+	group := coreauth.ResolveIndexedCatalogOpenAICompatConfig(cfg.OpenAICompatibility, a, name)
+	if group == nil || !group.LiteLLMDiscovery || len(group.Models) != 0 || group.Prefix == "" || group.Prefix != a.Prefix || group.Name != name {
+		return nil
+	}
 	for _, entry := range group.APIKeyEntries {
-		if key != "" && configAPIKeyMatchesConfigAuth(entry.APIKey, group.BaseURL, key, base) && strings.TrimSpace(entry.ProxyURL) == a.ProxyURL {
-			return true
+		if strings.TrimSpace(entry.APIKey) == key && strings.TrimSpace(entry.ProxyURL) == a.ProxyURL {
+			return group
 		}
 	}
-	return false
+	return nil
 }
 
 func (s *Service) runLiteLLMDiscovery(ctx context.Context) {
@@ -60,10 +64,10 @@ func (s *Service) refreshLiteLLMModels(ctx context.Context) {
 		provider := util.OpenAICompatibleProviderKey(group.Name)
 		for _, id := range s.coreManager.IDsByProvider(provider) {
 			a, ok := s.coreManager.GetByID(id)
-			if !ok || !isLiteLLMDiscoveryAuth(cfg, a) || configEntryForAuthIndex(a, cfg.OpenAICompatibility) != &cfg.OpenAICompatibility[i] {
+			if !ok || liteLLMDiscoveryGroup(cfg, a) != &cfg.OpenAICompatibility[i] {
 				continue
 			}
-			key, base := authAPIKeyCredentials(a)
+			key, base := strings.TrimSpace(a.Attributes[coreauth.AttributeAPIKey]), strings.TrimSpace(group.BaseURL)
 			proxy := a.ProxyURL
 			if proxy == "" {
 				proxy = cfg.ProxyURL

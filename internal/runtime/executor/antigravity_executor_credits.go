@@ -27,6 +27,7 @@ import (
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/runtime/executor/helps"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/util"
 	sdkAuth "github.com/router-for-me/CLIProxyAPI/v8/sdk/auth"
+	sdkauth "github.com/router-for-me/CLIProxyAPI/v8/sdk/auth"
 	cliproxyauth "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/auth"
 	cliproxyexecutor "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/executor"
 	"github.com/router-for-me/CLIProxyAPI/v8/sdk/httptransport"
@@ -39,6 +40,17 @@ type antigravity429Category string
 type antigravityCreditsCacheScope struct {
 	authID string
 	scope  string
+}
+
+type antigravityTransientNotFoundBackoffKey struct {
+	authID string
+	scope  string
+	model  string
+}
+
+type antigravityTransientNotFoundBackoffEntry struct {
+	windowUntil time.Time
+	nextLevel   int
 }
 
 type antigravityCreditsScopeState struct {
@@ -57,7 +69,8 @@ type antigravityCreditsFailureState struct {
 type antigravity429DecisionKind string
 
 const (
-	antigravityLoadCodeAssistMaxResponseBytes = 1 << 20
+	antigravityTransientNotFoundBackoffIdleReset = 30 * time.Minute
+	antigravityLoadCodeAssistMaxResponseBytes    = 1 << 20
 	// antigravityRetryDelayCeiling mirrors Hub 2.36.0's 240s (4-minute) retry delay ceiling.
 	antigravityRetryDelayCeiling = 240 * time.Second
 
@@ -100,10 +113,22 @@ var (
 		"billing account",
 		"individual quota reached",
 	}
-	antigravityClearedCreditsBalancePayload = []byte("null")
-	antigravityCreditsBalanceWriteSeq       atomic.Uint64
-	antigravityCreditsBalanceWritePrefix    = newAntigravityCreditsBalanceWritePrefix()
-	antigravityTPURetrySleep                = defaultAntigravityTPURetrySleep
+	antigravityClearedCreditsBalancePayload   = []byte("null")
+	antigravityCreditsBalanceWriteSeq         atomic.Uint64
+	antigravityCreditsBalanceWritePrefix      = newAntigravityCreditsBalanceWritePrefix()
+	antigravityTPURetrySleep                  = defaultAntigravityTPURetrySleep
+	antigravityTransientNotFoundBackoffByAuth sync.Map
+	antigravityTransientNotFoundLastPruneUnix atomic.Int64
+	antigravityTransientNotFoundNow           = time.Now
+	antigravityTransientNotFoundBackoffSteps  = [...]time.Duration{
+		30 * time.Second,
+		1 * time.Minute,
+		2 * time.Minute,
+		4 * time.Minute,
+		15 * time.Minute,
+		1 * time.Hour,
+		12 * time.Hour,
+	}
 )
 
 func defaultAntigravityTPURetrySleep(ctx context.Context, d time.Duration) error {
@@ -630,6 +655,13 @@ func (e *AntigravityExecutor) shouldAntigravitySameAuthMicroRetry(ctx context.Co
 		if helps.IsAntigravityIncompleteEnvelopeUnexpectedEOF(statusCode, body) {
 			return true, nil
 		}
+	case http.StatusNotFound:
+		if !e.matchesAnyRequestScopedErrorRule(ctx, auth, statusCode, body) && helps.IsAntigravityTransientNotFoundError(statusCode, body) {
+			if maxDelay := helps.MaxAntigravityNotFoundRetryDelayWithHeaders(headers, body, time.Now()); maxDelay != nil && *maxDelay > 0 {
+				return false, nil
+			}
+			return true, nil
+		}
 	}
 	if statusCode == http.StatusTooManyRequests {
 		decision := decideAntigravity429WithHeaders(body, headers)
@@ -685,6 +717,13 @@ func (e *AntigravityExecutor) shouldAntigravityContinuationLegRetryWithErr(ctx c
 		}
 	case http.StatusBadRequest:
 		if helps.IsAntigravityIncompleteEnvelopeUnexpectedEOF(statusCode, body) {
+			return true, retryAfter
+		}
+	case http.StatusNotFound:
+		if !e.matchesAnyRequestScopedErrorRule(ctx, auth, statusCode, body) && helps.IsAntigravityTransientNotFoundError(statusCode, body) {
+			if maxDelay := helps.MaxAntigravityNotFoundRetryDelayWithHeaders(headers, body, time.Now()); maxDelay != nil && *maxDelay > helps.AntigravityContinuationMaxErrorResumeDelay {
+				return false, nil
+			}
 			return true, retryAfter
 		}
 	case http.StatusTooManyRequests:
@@ -802,14 +841,7 @@ func (t *antigravityCreditsRefreshTask) isActive() bool {
 	return t.ctx != nil && t.ctx.Err() == nil
 }
 
-type antigravityTokenRefreshData struct {
-	AccessToken  string `json:"access_token"`
-	RefreshToken string `json:"refresh_token"`
-	ExpiresIn    int64  `json:"expires_in"`
-	TokenType    string `json:"token_type"`
-	Scope        string `json:"scope"`
-	requestedAt  time.Time
-}
+type antigravityTokenRefreshData = sdkauth.AntigravityGrant
 
 func antigravityAuthHasCredits(auth *cliproxyauth.Auth) bool {
 	ok, err := antigravityAuthHasCreditsRequired(context.Background(), auth)
@@ -1506,6 +1538,10 @@ func newAntigravityStatusErrWithHeaders(statusCode int, headers http.Header, bod
 		if ceilingDelay := antigravityCeilingRetryAfter(headers, body, now); ceilingDelay != nil {
 			err.retryAfter = ceilingDelay
 		}
+	} else if statusCode == http.StatusNotFound {
+		if maxDelay := helps.MaxAntigravityNotFoundRetryDelayWithHeaders(headers, body, now); maxDelay != nil && *maxDelay > 0 {
+			err.retryAfter = maxDelay
+		}
 	} else if statusCode == http.StatusUnauthorized {
 		err.credentialScoped = true
 		if reason, policyCredTerm, policyReqTerm := parseAntigravityPolicyErrorForStatus(http.StatusUnauthorized, body); policyCredTerm && !policyReqTerm && reason != "ACCESS_TOKEN_EXPIRED" {
@@ -1524,7 +1560,7 @@ func newAntigravityStatusErrWithHeaders(statusCode int, headers http.Header, bod
 			err.tosAppealURL = violation.AppealURL
 			err.tosAppealURLText = violation.AppealURLText
 			return err
-		} else if cliproxyauth.IsAntigravityValidationRequiredError(err) {
+		} else if cliproxyauth.IsAntigravityValidationRequiredError(err) && !antigravityBodyHasNonValidationStrictDenial(body) {
 			err.validationRequired = true
 			err.credentialScoped = true
 		}
@@ -1638,7 +1674,13 @@ func extractAntigravityInBandError(unwrappedPayload []byte) (ojson.Result, bool)
 }
 
 func antigravityInBandErrorStatusCode(errorResult ojson.Result) int {
-	return helps.MapGoogleRPCStatusToHTTP(int(errorResult.Get("code").Int()), errorResult.Get("status").String())
+	codeNode := errorResult.Get("code")
+	status := strings.TrimSpace(errorResult.Get("status").String())
+	code := int(codeNode.Int())
+	if code == 0 && status == "" && codeNode.Type == ojson.String {
+		status = strings.TrimSpace(codeNode.Str)
+	}
+	return helps.MapGoogleRPCStatusToHTTP(code, status)
 }
 
 func antigravityHeaderValue(headers http.Header, name string) string {
@@ -1737,7 +1779,7 @@ func (e *AntigravityExecutor) applyAntigravityUpstreamError(
 	}
 	if errClear := clearAntigravityReasoningReplayOnInvalidSignature(ctx, replayScope, statusCode, body); errClear != nil {
 		// Report the upstream failure rather than the cleanup failure.
-		logAntigravityReasoningReplayDegraded(replayScope, "invalidate", errClear)
+		logAntigravityReasoningReplayDegraded(ctx, replayScope, "invalidate", errClear)
 	}
 	var cfg *config.Config
 	if e != nil {
@@ -1772,7 +1814,20 @@ func (e *AntigravityExecutor) applyAntigravityUpstreamError(
 			closeAntigravityAuthIdleTransports(auth)
 		}
 	}
-	return newAntigravityStatusErrWithHeaders(statusCode, headers, body)
+	errStatus := newAntigravityStatusErrWithHeaders(statusCode, headers, body)
+	if statusCode == http.StatusNotFound &&
+		errStatus.retryAfter == nil &&
+		!errStatus.requestStop &&
+		!policyCredTerm && !policyReqTerm &&
+		!antigravityCoolingDisabled(auth, cfg) &&
+		!e.matchesAnyRequestScopedErrorRule(ctx, auth, statusCode, body) &&
+		helps.IsAntigravityTransientNotFoundError(statusCode, body) {
+		if delay, okDelay := recordAntigravityTransientNotFoundBackoff(auth, upstreamModel, antigravityTransientNotFoundNow()); okDelay && delay > 0 {
+			d := delay
+			errStatus.retryAfter = &d
+		}
+	}
+	return errStatus
 }
 
 func (e *AntigravityExecutor) applyAntigravityUpstreamStopError(
@@ -2531,7 +2586,7 @@ func (e *AntigravityExecutor) updateAntigravityCreditsBalanceForTaskWithShadow(c
 	}
 	expiry, expiryKnown := auth.ExpirationTime()
 	needsTokenRefresh := token == ""
-	if !needsTokenRefresh && expiryKnown && !expiry.IsZero() && !expiry.After(antigravityNow().Add(antigravityTokenRefreshWindow(e.cfg))) {
+	if !needsTokenRefresh && expiryKnown && !expiry.IsZero() && !expiry.After(antigravityNow().Add(cliproxyauth.RefreshPolicyForConfig(e.cfg).AntigravityRequestWindow())) {
 		needsTokenRefresh = true
 	}
 	if needsTokenRefresh {
@@ -2571,6 +2626,7 @@ func (e *AntigravityExecutor) updateAntigravityCreditsBalanceForTaskWithShadow(c
 		httpReq.Host = host
 	}
 	util.ApplyCustomHeadersFromAttrs(httpReq, auth.Attributes, http.Header{})
+	helps.ApplyAntigravityAccountTrack(httpReq, auth)
 	if antigravity.ShouldOmitAntigravityUserProjectHeader(helps.AntigravityAuthMode(auth), endpointURL) {
 		httpReq.Header.Del("X-Goog-User-Project")
 	}
@@ -2787,10 +2843,113 @@ func lockAntigravityCreditsScope(auth *cliproxyauth.Auth) (any, func(), bool) {
 				}
 				return true
 			})
+			antigravityTransientNotFoundBackoffByAuth.Range(func(key, _ any) bool {
+				if scoped, ok := key.(antigravityTransientNotFoundBackoffKey); ok && scoped.authID == authID && scoped.scope != scope {
+					antigravityTransientNotFoundBackoffByAuth.Delete(key)
+				}
+				return true
+			})
 		}
 		state.scope = scope
 	}
 	return newAntigravityCreditsCacheKey(authID, scope), state.mu.Unlock, true
+}
+
+func antigravityTransientNotFoundKey(auth *cliproxyauth.Auth, modelName string) (antigravityTransientNotFoundBackoffKey, bool) {
+	if auth == nil {
+		return antigravityTransientNotFoundBackoffKey{}, false
+	}
+	authID := strings.TrimSpace(auth.ID)
+	model := strings.ToLower(strings.TrimSpace(modelName))
+	if authID == "" || model == "" {
+		return antigravityTransientNotFoundBackoffKey{}, false
+	}
+	return antigravityTransientNotFoundBackoffKey{
+		authID: authID,
+		scope:  cliproxyauth.AntigravityCreditsScope(auth),
+		model:  model,
+	}, true
+}
+
+func recordAntigravityTransientNotFoundBackoff(auth *cliproxyauth.Auth, modelName string, now time.Time) (time.Duration, bool) {
+	key, okKey := antigravityTransientNotFoundKey(auth, modelName)
+	if !okKey {
+		return 0, false
+	}
+	_, unlock, current := lockAntigravityCreditsScope(auth)
+	if !current {
+		return 0, false
+	}
+	defer unlock()
+
+	now = now.UTC().Round(0)
+	pruneExpiredAntigravityTransientNotFoundBackoff(now, key)
+	level := 0
+	if raw, okLoad := antigravityTransientNotFoundBackoffByAuth.Load(key); okLoad {
+		if entry, okEntry := raw.(antigravityTransientNotFoundBackoffEntry); okEntry {
+			if entry.windowUntil.After(now) {
+				return entry.windowUntil.Sub(now), true
+			}
+			if !entry.windowUntil.IsZero() && now.Sub(entry.windowUntil) < antigravityTransientNotFoundBackoffIdleReset {
+				level = entry.nextLevel
+			}
+		}
+	}
+	if level < 0 {
+		level = 0
+	}
+	if level >= len(antigravityTransientNotFoundBackoffSteps) {
+		level = len(antigravityTransientNotFoundBackoffSteps) - 1
+	}
+	duration := antigravityTransientNotFoundBackoffSteps[level]
+	nextLevel := level + 1
+	if nextLevel >= len(antigravityTransientNotFoundBackoffSteps) {
+		nextLevel = len(antigravityTransientNotFoundBackoffSteps) - 1
+	}
+	antigravityTransientNotFoundBackoffByAuth.Store(key, antigravityTransientNotFoundBackoffEntry{
+		windowUntil: now.Add(duration).UTC().Round(0),
+		nextLevel:   nextLevel,
+	})
+	return duration, true
+}
+
+func pruneExpiredAntigravityTransientNotFoundBackoff(now time.Time, keepKey antigravityTransientNotFoundBackoffKey) {
+	nowUnix := now.Unix()
+	lastUnix := antigravityTransientNotFoundLastPruneUnix.Load()
+	intervalSec := int64(antigravityTransientNotFoundBackoffIdleReset / time.Second)
+	if lastUnix != 0 && nowUnix >= lastUnix && nowUnix-lastUnix < intervalSec {
+		return
+	}
+	if !antigravityTransientNotFoundLastPruneUnix.CompareAndSwap(lastUnix, nowUnix) {
+		return
+	}
+	antigravityTransientNotFoundBackoffByAuth.Range(func(k, v any) bool {
+		key, okKey := k.(antigravityTransientNotFoundBackoffKey)
+		if !okKey || key == keepKey {
+			return true
+		}
+		entry, okEntry := v.(antigravityTransientNotFoundBackoffEntry)
+		if !okEntry || entry.windowUntil.IsZero() || now.Sub(entry.windowUntil) >= antigravityTransientNotFoundBackoffIdleReset {
+			antigravityTransientNotFoundBackoffByAuth.CompareAndDelete(k, v)
+		}
+		return true
+	})
+}
+
+func clearAntigravityTransientNotFoundBackoff(auth *cliproxyauth.Auth, modelName string) {
+	key, okKey := antigravityTransientNotFoundKey(auth, modelName)
+	if !okKey {
+		return
+	}
+	if _, okLoad := antigravityTransientNotFoundBackoffByAuth.Load(key); !okLoad {
+		return
+	}
+	_, unlock, current := lockAntigravityCreditsScope(auth)
+	if !current {
+		return
+	}
+	defer unlock()
+	antigravityTransientNotFoundBackoffByAuth.Delete(key)
 }
 
 func antigravityCreditsBalanceKey(authID string, scope ...string) string {

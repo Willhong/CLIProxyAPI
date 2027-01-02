@@ -2,11 +2,11 @@ package auth
 
 import (
 	"context"
+	"github.com/MoeForge/moego/regexp"
 	"net/http"
 	"os"
 	"os/exec"
 	"path/filepath"
-	"regexp"
 	"sync"
 	"testing"
 

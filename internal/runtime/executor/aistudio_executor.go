@@ -127,6 +127,9 @@ func (e *AIStudioExecutor) Execute(ctx context.Context, auth *cliproxyauth.Auth,
 	if opts.Alt == "responses/compact" {
 		return resp, statusErr{code: http.StatusNotImplemented, msg: "/responses/compact not supported"}
 	}
+	if helps.IsOpenAIImageRequest(opts) {
+		return helps.ExecuteGeminiOpenAIImage(ctx, e.Identifier(), auth, req, opts, e.Execute)
+	}
 	ctx = helps.EnsureSessionContext(ctx, opts, req.Payload)
 	baseModel := thinking.ParseSuffix(req.Model).ModelName
 	reporter := helps.NewExecutorUsageReporter(ctx, e, baseModel, auth)
@@ -174,7 +177,7 @@ func (e *AIStudioExecutor) Execute(ctx context.Context, auth *cliproxyauth.Auth,
 	})
 
 	reporter.StartResponseTTFT()
-	wsResp, err := e.relay.NonStream(ctx, authID, wsReq)
+	wsResp, err := e.relay.NonStream(reporter.Upstream.WithContext(ctx), authID, wsReq)
 	if err != nil {
 		if wsResp != nil {
 			if wsResp.Status > 0 {
@@ -202,7 +205,7 @@ func (e *AIStudioExecutor) Execute(ctx context.Context, auth *cliproxyauth.Auth,
 	}
 	if wsResp.Status < 200 || wsResp.Status >= 300 {
 		if errClear := clearAntigravityReasoningReplayOnInvalidSignature(ctx, body.replayScope, wsResp.Status, wsResp.Body); errClear != nil {
-			logAntigravityReasoningReplayDegraded(body.replayScope, "invalidate", errClear)
+			logAntigravityReasoningReplayDegraded(ctx, body.replayScope, "invalidate", errClear)
 		}
 		err = statusErr{code: wsResp.Status, msg: string(wsResp.Body)}
 		if len(wsResp.StreamBody) > 0 || len(wsResp.Body) > 0 {
@@ -257,6 +260,9 @@ func (e *AIStudioExecutor) ExecuteStream(ctx context.Context, auth *cliproxyauth
 	if opts.Alt == "responses/compact" {
 		return nil, statusErr{code: http.StatusNotImplemented, msg: "/responses/compact not supported"}
 	}
+	if helps.IsOpenAIImageRequest(opts) {
+		return helps.ExecuteGeminiOpenAIImageStream(ctx, e.Identifier(), auth, req, opts, e.ExecuteStream)
+	}
 	ctx = helps.EnsureSessionContext(ctx, opts, req.Payload)
 	baseModel := thinking.ParseSuffix(req.Model).ModelName
 	reporter := helps.NewExecutorUsageReporter(ctx, e, baseModel, auth)
@@ -308,7 +314,7 @@ func (e *AIStudioExecutor) ExecuteStream(ctx context.Context, auth *cliproxyauth
 			cancelStream()
 		}
 	}()
-	wsStream, err := e.relay.Stream(streamCtx, authID, wsReq)
+	wsStream, err := e.relay.Stream(reporter.Upstream.WithContext(streamCtx), authID, wsReq)
 	if err != nil {
 		helps.RecordAPIResponseError(ctx, e.cfg, err)
 		return nil, err
@@ -335,7 +341,7 @@ func (e *AIStudioExecutor) ExecuteStream(ctx context.Context, auth *cliproxyauth
 		publishNon2xxStreamFailure := func() error {
 			errBytes := errBody.Bytes()
 			if errClear := clearAntigravityReasoningReplayOnInvalidSignature(ctx, body.replayScope, firstEvent.Status, errBytes); errClear != nil {
-				logAntigravityReasoningReplayDegraded(body.replayScope, "invalidate", errClear)
+				logAntigravityReasoningReplayDegraded(ctx, body.replayScope, "invalidate", errClear)
 			}
 			statusError := statusErr{code: firstEvent.Status, msg: errBody.String()}
 			streamUsage := observeAIStudioRelayUsageBody(errBytes, body.payload, reporter)
@@ -388,7 +394,7 @@ func (e *AIStudioExecutor) consumeStream(
 	firstEvent wsrelay.StreamEvent,
 	wsStream <-chan wsrelay.StreamEvent,
 ) <-chan cliproxyexecutor.StreamChunk {
-	out := make(chan cliproxyexecutor.StreamChunk, 1)
+	out := make(chan cliproxyexecutor.StreamChunk, 2)
 	go func(first wsrelay.StreamEvent) {
 		defer close(out)
 		if cancelStream != nil {
@@ -429,6 +435,9 @@ func (e *AIStudioExecutor) consumeStream(
 		}()
 		var streamErr error
 		defer func() {
+			if streamErr != nil {
+				observePendingRelayUsage()
+			}
 			_ = helps.StopTranslatedClaudeStream(ctx, &streamErr, reporter, &streamUsage, out)
 		}()
 		var param any
@@ -448,9 +457,10 @@ func (e *AIStudioExecutor) consumeStream(
 			_ = helps.StopTranslatedClaudeStream(ctx, &streamErr, reporter, &streamUsage, out)
 			return false
 		}
+		translateCtx := context.WithValue(ctx, "alt", opts.Alt)
 		emitRelayFrame := func(frame []byte) bool {
 			filtered := helps.FilterSSEUsageMetadata(frame)
-			lines := helps.TranslateStreamWithClaudeInputTokens(ctx, body.toFormat, responseFormat, req.Model, helps.ApplyPatchOriginalRequest(req, opts), translatedReq, filtered, &param, claudeInputTokens)
+			lines := helps.TranslateStreamWithClaudeInputTokens(translateCtx, body.toFormat, responseFormat, req.Model, helps.ApplyPatchOriginalRequest(req, opts), translatedReq, filtered, &param, claudeInputTokens)
 			helps.RecordApplyPatchStreamFailure(ctx, param, reporter, statusErr{code: http.StatusBadGateway, msg: helps.ApplyPatchUpstreamErrorMessage})
 			helps.CaptureTranslatedClaudeStreamError(responseFormat, lines, &streamErr, func(msg string) error {
 				return newGeminiTranslatedClaudeErrorStatusErr(msg)
@@ -460,8 +470,12 @@ func (e *AIStudioExecutor) consumeStream(
 			}
 			for i := range lines {
 				spaced := ensureColonSpacedJSON(lines[i])
+				chunk := cliproxyexecutor.StreamChunk{
+					Payload:             spaced,
+					PairedTerminalError: streamErr != nil && helps.IsTranslatedClaudeStreamErrorChunk(responseFormat, lines[i]),
+				}
 				select {
-				case out <- cliproxyexecutor.StreamChunk{Payload: spaced}:
+				case out <- chunk:
 					if len(spaced) > 0 {
 						zeroOutputGuard.MarkEmitted()
 					}
@@ -546,15 +560,19 @@ func (e *AIStudioExecutor) consumeStream(
 			if ctx.Err() != nil {
 				return
 			}
-			lines := helps.TranslateStreamWithClaudeInputTokens(ctx, body.toFormat, responseFormat, req.Model, helps.ApplyPatchOriginalRequest(req, opts), translatedReq, []byte("[DONE]"), &param, claudeInputTokens)
+			lines := helps.TranslateStreamWithClaudeInputTokens(translateCtx, body.toFormat, responseFormat, req.Model, helps.ApplyPatchOriginalRequest(req, opts), translatedReq, []byte("[DONE]"), &param, claudeInputTokens)
 			helps.RecordApplyPatchStreamFailure(ctx, param, reporter, statusErr{code: http.StatusBadGateway, msg: helps.ApplyPatchUpstreamErrorMessage})
 			helps.CaptureTranslatedClaudeStreamError(responseFormat, lines, &streamErr, func(msg string) error {
 				return newGeminiTranslatedClaudeErrorStatusErr(msg)
 			})
 			commitReplay()
 			for _, line := range lines {
+				chunk := cliproxyexecutor.StreamChunk{
+					Payload:             ensureColonSpacedJSON(line),
+					PairedTerminalError: streamErr != nil && helps.IsTranslatedClaudeStreamErrorChunk(responseFormat, line),
+				}
 				select {
-				case out <- cliproxyexecutor.StreamChunk{Payload: ensureColonSpacedJSON(line)}:
+				case out <- chunk:
 				case <-ctx.Done():
 					return
 				}
@@ -598,6 +616,10 @@ func (e *AIStudioExecutor) consumeStream(
 				}
 			case wsrelay.MessageTypeStreamEnd:
 				if ctx != nil && ctx.Err() != nil {
+					observePendingRelayUsage()
+					if helps.StopTranslatedClaudeStream(ctx, &streamErr, reporter, &streamUsage, out) {
+						return false
+					}
 					publishStreamFailure(ctx.Err())
 					return false
 				}
@@ -615,7 +637,7 @@ func (e *AIStudioExecutor) consumeStream(
 				}
 				if event.Status < http.StatusOK || event.Status >= http.StatusMultipleChoices {
 					if errClear := clearAntigravityReasoningReplayOnInvalidSignature(ctx, body.replayScope, event.Status, event.Payload); errClear != nil {
-						logAntigravityReasoningReplayDegraded(body.replayScope, "invalidate", errClear)
+						logAntigravityReasoningReplayDegraded(ctx, body.replayScope, "invalidate", errClear)
 					}
 					errResponse := statusErr{code: event.Status, msg: string(event.Payload)}
 					helps.RecordAPIResponseError(ctx, e.cfg, errResponse)
@@ -672,15 +694,19 @@ func (e *AIStudioExecutor) consumeStream(
 						replayAccumulator.terminal = true
 					}
 				}
-				lines := helps.TranslateStreamWithClaudeInputTokens(ctx, body.toFormat, responseFormat, req.Model, helps.ApplyPatchOriginalRequest(req, opts), translatedReq, event.Payload, &param, claudeInputTokens)
+				lines := helps.TranslateStreamWithClaudeInputTokens(translateCtx, body.toFormat, responseFormat, req.Model, helps.ApplyPatchOriginalRequest(req, opts), translatedReq, event.Payload, &param, claudeInputTokens)
 				helps.RecordApplyPatchStreamFailure(ctx, param, reporter, statusErr{code: http.StatusBadGateway, msg: helps.ApplyPatchUpstreamErrorMessage})
 				helps.CaptureTranslatedClaudeStreamError(responseFormat, lines, &streamErr, func(msg string) error {
 					return newGeminiTranslatedClaudeErrorStatusErr(msg)
 				})
 				commitReplay()
 				for i := range lines {
+					chunk := cliproxyexecutor.StreamChunk{
+						Payload:             ensureColonSpacedJSON(lines[i]),
+						PairedTerminalError: streamErr != nil && helps.IsTranslatedClaudeStreamErrorChunk(responseFormat, lines[i]),
+					}
 					select {
-					case out <- cliproxyexecutor.StreamChunk{Payload: ensureColonSpacedJSON(lines[i])}:
+					case out <- chunk:
 					case <-ctx.Done():
 						return false
 					}
@@ -741,6 +767,9 @@ func (e *AIStudioExecutor) consumeStream(
 			}
 		}
 		_ = helps.EndApplyPatchStream(ctx, param, reporter, out, statusErr{code: http.StatusBadGateway, msg: helps.ApplyPatchUpstreamErrorMessage})
+		if streamErr != nil {
+			observePendingRelayUsage()
+		}
 		_ = helps.StopTranslatedClaudeStream(ctx, &streamErr, reporter, &streamUsage, out)
 	}(firstEvent)
 	return out
@@ -840,7 +869,7 @@ func (e *AIStudioExecutor) translateRequest(ctx context.Context, req cliproxyexe
 		return nil, translatedPayload{}, err
 	}
 	doc := ojson.NewDoc(payload)
-	if err = helps.ApplyThinkingWithSourcePayloadDoc(doc, req.Payload, originalPayloadSource, req.Model, from.String(), to.String(), e.Identifier()); err != nil {
+	if err = helps.ApplyThinkingWithSourcePayloadDocContext(ctx, doc, req.Payload, originalPayloadSource, req.Model, from.String(), to.String(), e.Identifier()); err != nil {
 		return nil, translatedPayload{}, err
 	}
 	fixGeminiImageAspectRatioDoc(baseModel, doc)
@@ -865,7 +894,7 @@ func (e *AIStudioExecutor) translateRequest(ctx context.Context, req cliproxyexe
 		helps.EnsureGeminiTrailingUserContentDoc(doc, "contents")
 	}
 	normalizeAIStudioThinkingLevelDoc(doc)
-	internalsignature.SanitizeNonVertexGeminiRequestThoughtSignaturesDoc(doc, "contents")
+	internalsignature.SanitizeNonVertexGeminiRequestThoughtSignaturesDocContext(ctx, doc, "contents")
 	replayScope := antigravityReasoningReplayScope{}
 	var replayRequestPayload []byte
 	if antigravityUsesReasoningReplayCache(baseModel) {
@@ -876,7 +905,7 @@ func (e *AIStudioExecutor) translateRequest(ctx context.Context, req cliproxyexe
 			return nil, translatedPayload{}, errReplay
 		}
 		if changedReplay {
-			internalsignature.SanitizeNonVertexGeminiRequestThoughtSignaturesDoc(doc, "contents")
+			internalsignature.SanitizeNonVertexGeminiRequestThoughtSignaturesDocContext(ctx, doc, "contents")
 		}
 	}
 	if action == "countTokens" {

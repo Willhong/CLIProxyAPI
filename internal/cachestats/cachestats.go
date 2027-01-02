@@ -5,8 +5,8 @@ package cachestats
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
+	"github.com/MoeForge/moego/json"
 	"os"
 	"path/filepath"
 	"sort"

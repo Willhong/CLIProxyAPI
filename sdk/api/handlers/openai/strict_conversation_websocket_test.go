@@ -12,6 +12,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/MoeForge/moego/ojson"
 	"github.com/gin-gonic/gin"
 	"github.com/gorilla/websocket"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/config"
@@ -19,7 +20,6 @@ import (
 	runtimeexecutor "github.com/router-for-me/CLIProxyAPI/v8/internal/runtime/executor"
 	"github.com/router-for-me/CLIProxyAPI/v8/sdk/api/handlers"
 	coreauth "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/auth"
-	"github.com/tidwall/gjson"
 )
 
 // The accounts below are synthetic local WebSocket servers. Routing uses the
@@ -65,7 +65,7 @@ func testStrictWebsocketRouting(t *testing.T, identityHeader string) {
 				t.Errorf("synthetic account %s read: %v", id, err)
 				return
 			}
-			if gjson.GetBytes(payload, "type").String() != "response.create" {
+			if ojson.GetBytes(payload, "type").String() != "response.create" {
 				t.Errorf("unexpected upstream frame: %s", payload)
 				return
 			}
@@ -136,11 +136,11 @@ func testStrictWebsocketRouting(t *testing.T, identityHeader string) {
 			if err != nil {
 				return "", err
 			}
-			switch gjson.GetBytes(payload, "type").String() {
+			switch ojson.GetBytes(payload, "type").String() {
 			case "error":
 				return "error: " + string(payload), nil
 			case "response.completed":
-				return gjson.GetBytes(payload, "response.output.0.content.0.text").String(), nil
+				return ojson.GetBytes(payload, "response.output.0.content.0.text").String(), nil
 			}
 		}
 	}

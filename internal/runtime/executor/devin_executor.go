@@ -16,10 +16,10 @@ import (
 
 	"github.com/MoeForge/moego/base64"
 	"github.com/MoeForge/moego/json"
-
 	"github.com/MoeForge/moego/ojson"
 	"github.com/google/uuid"
 	devinauth "github.com/router-for-me/CLIProxyAPI/v8/internal/auth/devin"
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/clienterror"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/config"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/registry"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/runtime/executor/helps"
@@ -238,17 +238,23 @@ func (e *DevinExecutor) CountTokens(_ context.Context, _ *cliproxyauth.Auth, req
 // Execute performs non-streaming execution against the Devin backend.
 func (e *DevinExecutor) Execute(ctx context.Context, auth *cliproxyauth.Auth, req cliproxyexecutor.Request, opts cliproxyexecutor.Options) (resp cliproxyexecutor.Response, err error) {
 	ctx = helps.EnsureSessionContext(ctx, opts, req.Payload)
+	summaryState := devinCompactionSummaryStateFromContext(ctx)
+	if summaryState != nil {
+		ctx = withoutDevinCompactionSummary(ctx)
+	}
 	if errExpand := helps.ExpandResponsesCompactionCapsulesWithContext(ctx, &req, &opts, "devin"); errExpand != nil {
 		return resp, compactionExpandError(errExpand)
 	}
-	if opts.Alt == "responses/compact" && opts.CompactionHooks != nil {
-		baseModel := thinking.ParseSuffix(req.Model).ModelName
-		decision := helps.EvaluatePluginCompaction(ctx, "devin", req, opts, baseModel, helps.ResponsesCompactionSourcePayload(req, opts))
-		if decision.Handled || helps.HasResponsesCompactionTriggerRequest(req, opts) {
-			return e.executeDevinResponsesCompactionWithDecision(ctx, auth, req, opts, decision)
+	if summaryState == nil {
+		if opts.Alt == "responses/compact" && opts.CompactionHooks != nil {
+			baseModel := thinking.ParseSuffix(req.Model).ModelName
+			decision := helps.EvaluatePluginCompaction(ctx, "devin", req, opts, baseModel, helps.ResponsesCompactionSourcePayload(req, opts))
+			if decision.Handled || helps.HasResponsesCompactionTriggerRequest(req, opts) {
+				return e.executeDevinResponsesCompactionWithDecision(ctx, auth, req, opts, decision)
+			}
+		} else if helps.HasResponsesCompactionTriggerRequest(req, opts) {
+			return e.executeDevinResponsesCompaction(ctx, auth, req, opts)
 		}
-	} else if helps.HasResponsesCompactionTriggerRequest(req, opts) {
-		return e.executeDevinResponsesCompaction(ctx, auth, req, opts)
 	}
 	targetModel := thinking.ParseSuffix(req.Model).ModelName
 
@@ -316,8 +322,17 @@ func (e *DevinExecutor) Execute(ctx context.Context, auth *cliproxyauth.Auth, re
 		if helps.ApplyPatchRequested(original) {
 			var patchErr statusErr
 			if errors.As(errConsume, &patchErr) && patchErr.diagnostic != "" {
+				if summaryState != nil {
+					patchErr.requestScoped = true
+					patchErr.requestStop = true
+				}
 				if respLog != nil && respLog.Usage != nil {
 					publishDevinUsageFailure(ctx, reporter, respLog.Usage, patchErr)
+				} else if summaryState != nil {
+					reporter.PublishFailure(ctx, patchErr)
+				}
+				if summaryState != nil && ctx.Err() == nil {
+					helps.RecordAPIResponseError(ctx, e.cfg, patchErr)
 				}
 				return resp, patchErr
 			}
@@ -327,8 +342,14 @@ func (e *DevinExecutor) Execute(ctx context.Context, auth *cliproxyauth.Auth, re
 				if errors.As(errConsume, &truncErr) && truncErr.IsStreamTruncated() {
 					wrappedPatchErr.streamTruncated = true
 				}
+				if summaryState != nil {
+					wrappedPatchErr.requestScoped = true
+					wrappedPatchErr.requestStop = true
+				}
 				if respLog != nil && respLog.Usage != nil {
 					publishDevinUsageFailure(ctx, reporter, respLog.Usage, wrappedPatchErr)
+				} else if summaryState != nil {
+					reporter.PublishFailure(ctx, wrappedPatchErr)
 				}
 				if ctx.Err() == nil {
 					helps.RecordAPIResponseError(ctx, e.cfg, wrappedPatchErr)
@@ -354,18 +375,39 @@ func (e *DevinExecutor) Execute(ctx context.Context, auth *cliproxyauth.Auth, re
 	out := sdktranslator.TranslateNonStream(ctx, sdktranslator.FormatInteractions, targetFormat, req.Model, helps.ApplyPatchOriginalRequest(req, opts), req.Payload, interactionsJSON, &param)
 	if helps.ApplyPatchTranslationError(param) != nil || len(out) == 0 {
 		patchErr := devinApplyPatchStatusError(patchDiagnostics.Render(param, ""))
+		if summaryState != nil {
+			patchErr.requestScoped = true
+			patchErr.requestStop = true
+		}
 		if respLog != nil && respLog.Usage != nil {
 			publishDevinUsageFailure(ctx, reporter, respLog.Usage, patchErr)
+		} else if summaryState != nil {
+			reporter.PublishFailureWithDetail(ctx, helps.ParseInteractionsUsage(interactionsJSON), patchErr)
 		}
 		if ctx.Err() == nil {
 			helps.RecordAPIResponseError(ctx, e.cfg, patchErr)
 		}
 		return cliproxyexecutor.Response{}, patchErr
 	}
-	reporter.Publish(ctx, helps.ParseInteractionsUsage(interactionsJSON))
 	if targetFormat == sdktranslator.FormatOpenAIResponse {
 		out = helps.EnsureResponsesUsageDetails(out)
 	}
+	if summaryState != nil {
+		compactedPayload, errBuild := helps.BuildResponsesCompactionResponseFromSummaryWithHooks(ctx, summaryState.provider, req.Model, summaryState.baseModel, summaryState.compactionOpts, summaryState.decision, out)
+		if errBuild != nil {
+			err = statusErr{code: http.StatusBadGateway, msg: errBuild.Error(), requestScoped: true, requestStop: true}
+			helps.RecordAPIResponseError(ctx, e.cfg, err)
+			reporter.PublishFailureWithDetail(ctx, helps.ParseInteractionsUsage(interactionsJSON), err)
+			return cliproxyexecutor.Response{}, err
+		}
+		reporter.Publish(ctx, helps.ParseInteractionsUsage(interactionsJSON))
+		resp = cliproxyexecutor.Response{
+			Payload: compactedPayload,
+			Headers: helps.MergeCompactionHeaders(httpResp.Header.Clone(), summaryState.decision.Headers),
+		}
+		return resp, nil
+	}
+	reporter.Publish(ctx, helps.ParseInteractionsUsage(interactionsJSON))
 	return cliproxyexecutor.Response{Payload: out, Headers: httpResp.Header.Clone()}, nil
 }
 
@@ -493,7 +535,7 @@ func (e *DevinExecutor) prepareDevinHTTPRequest(ctx context.Context, auth *clipr
 		}
 	}
 
-	chatModelUID := helps.ResolveDevinChatModelUID(req.Model, thinkingLevel, budgetTokens)
+	chatModelUID := helps.ResolveDevinChatModelUIDContext(ctx, req.Model, thinkingLevel, budgetTokens)
 
 	helps.RestoreDevinToolCallIDs(prompts)
 	matcher := e.getSensitiveWordMatcher()
@@ -1131,7 +1173,12 @@ func (e *DevinExecutor) streamDevinFramesForAuth(
 				if createdSent {
 					failedDoc := ojson.NewDoc([]byte(`{"event_type":"response.failed","error":{"message":"","code":""}}`))
 					_ = failedDoc.Set("error.message", errTrailer.Error())
-					_ = failedDoc.Set("error.code", fmt.Sprintf("%d", code))
+					if clienterror.IsDevinContentPolicyError(code, errTrailer) {
+						_ = failedDoc.Set("error.code", "unauthorized_client")
+						_ = failedDoc.Set("error.type", "permission_error")
+					} else {
+						_ = failedDoc.Set("error.code", fmt.Sprintf("%d", code))
+					}
 					_ = emitInteractionsEvent(failedDoc.Bytes())
 				}
 				emitStreamError(trailerErr)
@@ -3265,11 +3312,51 @@ func newDevinStatusError(code int, headers http.Header, body []byte) statusErr {
 	return newDevinStatusErrorForAuth(code, headers, body, nil)
 }
 
+// formatDevinDirectContentPolicyError normalizes a direct HTTP 403 content-policy
+// rejection from Devin into the canonical Devin upstream error text so downstream
+// handlers consistently map it to HTTP 403 with code "unauthorized_client".
+func formatDevinDirectContentPolicyError(body []byte) (string, bool) {
+	trimmed := strings.TrimSpace(string(body))
+	if trimmed == "" {
+		return "", false
+	}
+	if ojson.Valid(trimmed) {
+		root := ojson.Parse(trimmed)
+		if root.IsObject() {
+			errObj := root
+			if nested := root.Get("error"); nested.IsObject() {
+				errObj = nested
+			}
+			errCode := strings.TrimSpace(errObj.Get("code").String())
+			errMsg := strings.TrimSpace(errObj.Get("message").String())
+			if strings.EqualFold(errCode, "permission_denied") &&
+				strings.Contains(strings.ToLower(errMsg), "blocked by our content policy") {
+				return fmt.Sprintf("devin upstream error (%s): %s", errCode, errMsg), true
+			}
+		}
+		return "", false
+	}
+	lower := strings.ToLower(trimmed)
+	if !strings.Contains(lower, "permission_denied") || !strings.Contains(lower, "blocked by our content policy") {
+		return "", false
+	}
+	if clienterror.IsDevinContentPolicyText(trimmed) {
+		return trimmed, true
+	}
+	return fmt.Sprintf("devin upstream error (permission_denied): %s", trimmed), true
+}
+
 // newDevinStatusErrorForAuth builds the scheduling view of a direct HTTP
 // (non-trailer) upstream failure. Daily/weekly quota exhaustion becomes
 // credential-scoped and, when auth is known, retries at the observed reset.
 func newDevinStatusErrorForAuth(code int, headers http.Header, body []byte, auth *cliproxyauth.Auth) statusErr {
-	err := statusErr{code: code, msg: string(body)}
+	msg := string(body)
+	if code == http.StatusForbidden {
+		if formatted, ok := formatDevinDirectContentPolicyError(body); ok {
+			msg = formatted
+		}
+	}
+	err := statusErr{code: code, msg: msg}
 	if code == http.StatusTooManyRequests && headers != nil {
 		if raw := strings.TrimSpace(headers.Get("Retry-After")); raw != "" {
 			if seconds, errParse := strconv.ParseInt(raw, 10, 64); errParse == nil && seconds >= 0 {
@@ -3293,16 +3380,8 @@ func devinAuthCredentials(auth *cliproxyauth.Auth) (apiKey string, baseURL strin
 		return "", helps.DevinDefaultBaseURL, ""
 	}
 	baseURL = helps.DevinDefaultBaseURL
+	apiKey = cliproxyauth.DevinSessionToken(auth)
 	if auth.Attributes != nil {
-		if v := strings.TrimSpace(auth.Attributes["api_key"]); v != "" {
-			apiKey = v
-		}
-		if v := strings.TrimSpace(auth.Attributes["session_token"]); v != "" && apiKey == "" {
-			apiKey = v
-		}
-		if v := strings.TrimSpace(auth.Attributes["token"]); v != "" && apiKey == "" {
-			apiKey = v
-		}
 		if v := strings.TrimSpace(auth.Attributes["base_url"]); v != "" {
 			baseURL = v
 		}
@@ -3311,12 +3390,6 @@ func devinAuthCredentials(auth *cliproxyauth.Auth) (apiKey string, baseURL strin
 		}
 	}
 	if auth.Metadata != nil {
-		if v, ok := auth.Metadata["api_key"].(string); ok && strings.TrimSpace(v) != "" && apiKey == "" {
-			apiKey = strings.TrimSpace(v)
-		}
-		if v, ok := auth.Metadata["session_token"].(string); ok && strings.TrimSpace(v) != "" && apiKey == "" {
-			apiKey = strings.TrimSpace(v)
-		}
 		if v, ok := auth.Metadata["base_url"].(string); ok && strings.TrimSpace(v) != "" && baseURL == helps.DevinDefaultBaseURL {
 			baseURL = strings.TrimSpace(v)
 		}
