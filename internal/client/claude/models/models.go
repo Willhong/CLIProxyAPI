@@ -1,13 +1,7 @@
 // Package models builds model catalogs for Anthropic clients.
 package models
 
-import (
-	"strings"
-
-	"github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/modelcatalog"
-)
-
-const claudeDDModelPrefix = "claude-fable-5-dd-"
+import "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/modelcatalog"
 
 // BuildResponse builds an Anthropic model response from available models.
 func BuildResponse(availableModels []map[string]any, disableCloaking bool) map[string]any {
@@ -19,7 +13,7 @@ func BuildResponse(availableModels []map[string]any, disableCloaking bool) map[s
 	if !disableCloaking {
 		for _, model := range models {
 			if id, ok := model["id"].(string); ok {
-				model["id"] = EnsureClaudeModelIDPrefix(id)
+				model["id"] = modelcatalog.ClaudeModelID(id)
 			}
 		}
 	}
@@ -39,57 +33,10 @@ func BuildResponse(availableModels []map[string]any, disableCloaking bool) map[s
 	}
 }
 
-// EnsureClaudeModelIDPrefix rewrites model IDs for Anthropic model listings.
-// IDs that already start with "claude-" are returned unchanged; all other IDs
-// become "claude-fable-5-dd-" plus the original ID with its characters reversed.
-func EnsureClaudeModelIDPrefix(id string) string {
-	if id == "" || strings.HasPrefix(id, "claude-") {
-		return id
-	}
-	return claudeDDModelPrefix + reverseModelID(id)
-}
-
-// ResolveClaudeModelIDPrefix reverses EnsureClaudeModelIDPrefix for request routing.
-// Optional thinking suffixes in model(value) form are preserved.
-func ResolveClaudeModelIDPrefix(id string) string {
-	if id == "" {
-		return id
-	}
-	base, suffix, hasSuffix := splitModelThinkingSuffix(id)
-	if !strings.HasPrefix(base, claudeDDModelPrefix) {
-		return id
-	}
-	encoded := base[len(claudeDDModelPrefix):]
-	if encoded == "" {
-		return id
-	}
-	resolved := reverseModelID(encoded)
-	if hasSuffix {
-		return resolved + "(" + suffix + ")"
-	}
-	return resolved
-}
-
 func cloneModel(model map[string]any) map[string]any {
 	cloned := make(map[string]any, len(model))
 	for key, value := range model {
 		cloned[key] = value
 	}
 	return cloned
-}
-
-func splitModelThinkingSuffix(model string) (base, suffix string, hasSuffix bool) {
-	lastOpen := strings.LastIndex(model, "(")
-	if lastOpen == -1 || !strings.HasSuffix(model, ")") {
-		return model, "", false
-	}
-	return model[:lastOpen], model[lastOpen+1 : len(model)-1], true
-}
-
-func reverseModelID(id string) string {
-	runes := []rune(id)
-	for i, j := 0, len(runes)-1; i < j; i, j = i+1, j-1 {
-		runes[i], runes[j] = runes[j], runes[i]
-	}
-	return string(runes)
 }

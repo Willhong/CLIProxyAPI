@@ -88,7 +88,12 @@ func TestRewriteClaudeDDModelInBody(t *testing.T) {
 		wantModel string
 	}{
 		{
-			name:      "encoded model is decoded",
+			name:      "new external alias with thinking suffix",
+			body:      `{"model":"claude-external-dd-o4-tpg(high)","messages":[]}`,
+			wantModel: "gpt-4o(high)",
+		},
+		{
+			name:      "legacy alias from a saved selection",
 			body:      `{"model":"claude-fable-5-dd-o4-tpg","messages":[]}`,
 			wantModel: "gpt-4o",
 		},

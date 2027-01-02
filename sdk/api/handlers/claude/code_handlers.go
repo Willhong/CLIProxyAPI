@@ -30,6 +30,7 @@ import (
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/util"
 	"github.com/router-for-me/CLIProxyAPI/v8/sdk/api/handlers"
 	coreauth "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/auth"
+	"github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/modelcatalog"
 	log "github.com/sirupsen/logrus"
 )
 
@@ -85,7 +86,7 @@ func (h *ClaudeCodeAPIHandler) ClaudeMessages(c *gin.Context) {
 		return
 	}
 
-	// Decode claude-fable-5-dd-<reversed> model IDs back to the real model name for routing.
+	// Route current and saved external model aliases to their original models.
 	rawJSON = rewriteClaudeDDModelInBody(rawJSON)
 
 	// Check if the client requested a streaming response.
@@ -117,7 +118,7 @@ func (h *ClaudeCodeAPIHandler) ClaudeCountTokens(c *gin.Context) {
 		return
 	}
 
-	// Decode claude-fable-5-dd-<reversed> model IDs back to the real model name for routing.
+	// Route current and saved external model aliases to their original models.
 	rawJSON = rewriteClaudeDDModelInBody(rawJSON)
 
 	c.Header("Content-Type", "application/json")
@@ -138,19 +139,18 @@ func (h *ClaudeCodeAPIHandler) ClaudeCountTokens(c *gin.Context) {
 	cliCancel()
 }
 
-// rewriteClaudeDDModelInBody decodes model IDs of the form claude-fable-5-dd-<reversed>
-// back into the original model name used for routing and upstream requests.
+// rewriteClaudeDDModelInBody resolves the model before routing a request.
 func rewriteClaudeDDModelInBody(rawJSON []byte) []byte {
 	modelName := ojson.GetBytesNoCopy(rawJSON, "model").String()
-	resolved := claudemodels.ResolveClaudeModelIDPrefix(modelName)
+	resolved := modelcatalog.ResolveClaudeModelID(modelName)
 	if resolved == modelName {
 		return rawJSON
 	}
-	updated, errSet := ojson.SetBytes(rawJSON, "model", resolved)
-	if errSet != nil {
+	doc := ojson.NewDoc(rawJSON)
+	if errSet := doc.Set("model", resolved); errSet != nil {
 		return rawJSON
 	}
-	return updated
+	return doc.Bytes()
 }
 
 // ClaudeModels handles the Claude models listing endpoint.

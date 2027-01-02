@@ -13,6 +13,7 @@ import (
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/config"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/registry"
 	coreauth "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/auth"
+	"github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/modelcatalog"
 )
 
 func TestLiteLLMDiscovery(t *testing.T) {
@@ -60,7 +61,7 @@ func TestLiteLLMDiscovery(t *testing.T) {
 	}
 	claude := claudemodels.BuildResponse(reg.GetAvailableModels("claude"), false)["data"].([]map[string]any)
 	if !slices.ContainsFunc(claude, func(m map[string]any) bool {
-		return claudemodels.ResolveClaudeModelIDPrefix(m["id"].(string)) == route && m["display_name"] == "LLM Console · test-local"
+		return modelcatalog.ResolveClaudeModelID(m["id"].(string)) == route && m["display_name"] == "LLM Console · test-local"
 	}) {
 		t.Fatal("missing Claude Code route")
 	}
